@@ -17,13 +17,12 @@ from urllib.error import HTTPError
 
 from kernel_agent_v1.async_runtime import AsyncKernelLabRunner, AsyncRunnerHooks
 from kernel_agent_v1.backends import RealSingleGpuBackend, SimulatedExecutionBackend
+from kernel_agent_v1.campaign import RouteCampaign
 from kernel_agent_v1.clock import RealClock, SimClock
 from kernel_agent_v1.closed_loop_tester import ClosedLoopTester
 from kernel_agent_v1.dual_research import DualResearch
 from kernel_agent_v1.evaluator import FINAL_BLOCK_IDS, TrustedEvaluator
 from kernel_agent_v1.experiments import format_comparison_report, run_three_way_comparison
-from kernel_agent_v1.gdn_campaign import GDN_CANDIDATE_FAILURES, GDN_ROOT_ROUTE, GdnRouteCampaign
-from kernel_agent_v1.gdn_task import load_official_definition, seed_gdn_candidate_source
 from kernel_agent_v1.llm import (
     DeepSeekClient,
     DeepSeekCoderAdapter,
@@ -31,6 +30,14 @@ from kernel_agent_v1.llm import (
     DeepSeekResearcherAdapter,
     LLMClient,
     LLMResponseFormatError,
+)
+from kernel_agent_v1.plugins import (
+    list_hardware_packs,
+    list_task_packs,
+    resolve_hardware_pack,
+    resolve_task_pack,
+    validate_hardware_pack,
+    validate_task_pack,
 )
 from kernel_agent_v1.protocol import (
     BudgetConfig,
@@ -118,16 +125,37 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
     if args.gpu_budget_s is not None:
         budgets.total_gpu_budget_s = args.gpu_budget_s
 
+    task_pack = resolve_task_pack(args.task)
+    hw_spec_arg = args.hardware or args.gpu
+    hardware_pack = resolve_hardware_pack(hw_spec_arg, fallback_generic=True)
+    gpu_name = hardware_pack.gpu_name if args.hardware else args.gpu
+
+    timing_baseline = args.timing_baseline or task_pack.spec.evaluation.default_timing_baseline
+    if (
+        task_pack.spec.evaluation.supported_timing_baselines
+        and timing_baseline not in task_pack.spec.evaluation.supported_timing_baselines
+    ):
+        print(
+            f"Unsupported timing baseline '{timing_baseline}' for task '{task_pack.spec.task_id}' "
+            f"(supported: {task_pack.spec.evaluation.supported_timing_baselines})",
+            file=sys.stderr,
+        )
+        return 2
+
     route_campaign = args.max_versions is not None and args.deepseek_live
     cfg = RuntimeConfig(
         run_id=args.run_id,
-        gpu_name=args.gpu,
+        gpu_name=gpu_name,
+        toolchain=hardware_pack.default_toolchain,
+        protocol_name=task_pack.spec.protocol_name,
+        num_benchmark_blocks=task_pack.spec.evaluation.num_blocks,
         scheduler_mode=args.scheduler,
         max_versions=args.max_versions,
         finalize_when_admission_frozen=route_campaign,
         budgets=budgets,
     )
-    evaluator = TrustedEvaluator.from_official_gdn_dataset(
+    evaluator = TrustedEvaluator.from_task_pack(
+        task_pack,
         device_id=f"{cfg.gpu_name}:0",
         min_gain_threshold=cfg.min_gain_threshold,
         use_measured_baselines=args.backend == "real-gpu",
@@ -137,69 +165,65 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         backend = RealSingleGpuBackend(
             gpu_index=args.gpu_index,
             enable_gpu_probe=True,
-            eval_cmd_template=[
-                sys.executable,
-                "-m",
-                "kernel_agent_v1.gdn_gpu_runner",
-                "--inputs",
-                "inputs.json",
-                "--output",
-                "output.json",
-            ],
-            ncu_cmd_template=[
-                sys.executable,
-                "-m",
-                "kernel_agent_v1.gdn_gpu_runner",
-                "--inputs",
-                "inputs.json",
-                "--output",
-                "output.json",
-            ],
+            eval_cmd_template=task_pack.eval_cmd_template(sys.executable),
+            ncu_cmd_template=task_pack.ncu_cmd_template(sys.executable),
         )
     else:
         clock = SimClock()
         backend = SimulatedExecutionBackend(evaluator)
 
-    rt = KernelLabRuntime(run_dir=run_dir, config=cfg, clock=clock, backend=backend)
+    rt = KernelLabRuntime(
+        run_dir=run_dir,
+        config=cfg,
+        clock=clock,
+        backend=backend,
+        hardware_pack=hardware_pack,
+        task_pack=task_pack,
+        use_measured_baselines=args.backend == "real-gpu",
+    )
     rt.store.write_json("run_config", {
         "args": vars(args),
         "runtime_config": asdict(cfg),
+        "hardware_pack": hardware_pack.to_metadata_dict(),
+        "task_pack": task_pack.to_metadata_dict(),
         "started_at": clock.now_iso(),
     })
     rt.evaluator = evaluator
     rt.operator.evaluator = evaluator
     rt.judge.evaluator = evaluator
-    rt.coder.enforce_gdn_abi = True
 
+    root_route = task_pack.spec.campaign.root_route_id
+    candidate_failures = frozenset(task_pack.spec.evaluation.candidate_failure_statuses)
     rt.register_route(
-        direction_id=GDN_ROOT_ROUTE,
-        hypothesis="Optimize GDN prefill k-last kernel on target GPU using official gdn-unified-v2 workloads",
+        direction_id=root_route,
+        hypothesis=task_pack.spec.campaign.root_hypothesis,
         priority=2.0,
         researcher_id="res_main",
     )
 
-    # Seed Round 0 candidate matching exact GDN ABI
-    lookup = rt.wiki.query(cfg.gpu_name, GDN_ROOT_ROUTE, ("gdn", "l4", "sm89"), clock.now_iso())
+    # Seed Round 0 candidate from TaskPack
+    seed_terms = (task_pack.spec.task_id, hardware_pack.gpu_name.lower(), hardware_pack.sm_arch.lower())
+    lookup = rt.wiki.query(cfg.gpu_name, root_route, seed_terms, clock.now_iso())
     seed_cmd = rt.leader.build_command(
         kind=CommandKind.IMPLEMENT_KERNEL.value,
         research_id=rt.leader.next_research_id(),
-        direction_id=GDN_ROOT_ROUTE,
-        target=TargetRef("V0", "fla-baseline"),
-        hypothesis="Seed verified GDN prefill baseline candidate",
+        direction_id=root_route,
+        target=TargetRef("V0", task_pack.spec.evaluation.baseline_artifact_id),
+        hypothesis=f"Seed verified {task_pack.spec.display_name} baseline candidate",
         evidence_refs=(lookup.lookup_id,),
-        instruction="Package seed GDN prefill kernel.py matching fixed ABI",
-        deliverable="kernel.py",
+        instruction=f"Package seed {task_pack.spec.entrypoint_file} matching fixed task ABI",
+        deliverable=task_pack.spec.entrypoint_file,
         reply_to="res_main",
-        allowed_paths=("kernel.py",),
+        allowed_paths=task_pack.spec.interface.allowed_paths,
         preserve_target=False,
     )
     rt.store.write_evidence(f"command-{seed_cmd.head.command_id}", seed_cmd.to_dict())
     seed_evt, seed_pkg = rt.submit_command_and_package(
         seed_cmd,
         {
-            "artifact_id": "art-seed-v0",
-            "entrypoint": "kernel.py",
-            "files": {"kernel.py": seed_gdn_candidate_source()},
+            "artifact_id": task_pack.spec.seed_artifact_id,
+            "entrypoint": task_pack.spec.entrypoint_file,
+            "files": task_pack.seed_files(),
         },
     )
     if seed_pkg is None:
@@ -223,7 +247,7 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
                     incumbent_path = Path(inc_pkg.root_dir) / inc_pkg.manifest.entrypoint
                     extra["incumbent_path"] = str(incumbent_path.resolve())
                 extra["device_id"] = evaluator.device_id
-                extra["timing_baseline"] = args.timing_baseline
+                extra["timing_baseline"] = timing_baseline
                 if args.smoke_cases > 0:
                     extra["max_cases"] = args.smoke_cases
                 return extra
@@ -241,9 +265,12 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
     )
     if args.audit_llm or args.max_versions is not None:
         llm_client = _AuditedLLMClient(llm_client, rt)
-    task_definition = load_official_definition()
-    res_adapter = DeepSeekResearcherAdapter(llm_client, rt.leader, task_definition=task_definition)
-    coder_adapter = DeepSeekCoderAdapter(llm_client, rt.coder, task_definition=task_definition)
+    res_adapter = DeepSeekResearcherAdapter(
+        llm_client, rt.leader, task_pack=task_pack, hardware_pack=hardware_pack
+    )
+    coder_adapter = DeepSeekCoderAdapter(
+        llm_client, rt.coder, task_pack=task_pack, hardware_pack=hardware_pack
+    )
 
     dual_research = (
         DualResearch(
@@ -345,7 +372,7 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
             return
         status = delivery.payload.get("status")
         repair_context = None
-        if delivery.result_kind == ResultKind.BENCHMARK_PARTIAL.value and status in GDN_CANDIDATE_FAILURES:
+        if delivery.result_kind == ResultKind.BENCHMARK_PARTIAL.value and status in candidate_failures:
             failed_package = runtime.packages_by_id.get(delivery.payload.get("package_id"))
             if failed_package is None:
                 print(f"[repair] missing source for {delivery.receipt_id}", file=sys.stderr)
@@ -363,10 +390,10 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         ):
             return
         rounds_remaining[0] -= 1
-        target = TargetRef(delivery.version_id or "V1", delivery.artifact_id or "art-seed-v0")
-        await _generate_candidate(GDN_ROOT_ROUTE, [delivery], target, repair_context, None)
+        target = TargetRef(delivery.version_id or "V1", delivery.artifact_id or task_pack.spec.seed_artifact_id)
+        await _generate_candidate(root_route, [delivery], target, repair_context, None)
 
-    campaign = GdnRouteCampaign(rt, _generate_candidate, res_adapter) if route_campaign else None
+    campaign = RouteCampaign(rt, _generate_candidate, res_adapter, task_pack=task_pack) if route_campaign else None
     runner = AsyncKernelLabRunner(
         rt, hooks=AsyncRunnerHooks(
             on_research_evidence=None if campaign else _on_evidence,
@@ -450,9 +477,21 @@ def main(argv: list[str] | None = None) -> int:
 
     run_p = sub.add_parser(
         "run",
-        help="Run end-to-end GDN optimization loop (real-gpu for Colab L4, or sim dry-run)",
+        help="Run end-to-end kernel optimization loop with pluggable TaskPack & HardwarePack",
     )
     run_p.add_argument("--backend", choices=("real-gpu", "sim"), default="sim")
+    run_p.add_argument(
+        "--task",
+        type=str,
+        default="gdn-prefill",
+        help="TaskPack id or local pack directory path (default: gdn-prefill).",
+    )
+    run_p.add_argument(
+        "--hardware",
+        type=str,
+        default=None,
+        help="HardwarePack id or local pack directory path (defaults to resolving --gpu).",
+    )
     run_p.add_argument("--gpu", type=str, default="NVIDIA-L4")
     run_p.add_argument("--gpu-index", type=int, default=0)
     run_p.add_argument("--run-id", type=str, default="gdn-l4-run-001")
@@ -487,9 +526,9 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--audit-llm", action="store_true", help="Persist model requests and responses.")
     run_p.add_argument(
         "--timing-baseline",
-        choices=("fla", "reference"),
-        default="fla",
-        help="GPU timing baseline: pinned FLA v0.5.2 (default) or pure-Python reference fallback.",
+        type=str,
+        default=None,
+        help="Timing baseline key supported by the selected TaskPack (defaults to TaskPack default, e.g. 'fla').",
     )
     run_p.add_argument("--smoke-cases", type=int, default=0)
     run_p.add_argument("--deepseek-live", action="store_true")
@@ -499,7 +538,39 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_p.add_argument("--deepseek-model", type=str, default="deepseek-chat")
 
+    lp_p = sub.add_parser("list-packs", help="List built-in HardwarePacks and TaskPacks")
+    lp_p.add_argument("--json", action="store_true", dest="as_json")
+
+    vp_p = sub.add_parser("validate-pack", help="Validate a HardwarePack or TaskPack directory")
+    vp_p.add_argument("kind", choices=("hardware", "task"))
+    vp_p.add_argument("path", type=str)
+
     args = parser.parse_args(argv)
+    if args.command == "list-packs":
+        hw_list = [p.to_metadata_dict() for p in list_hardware_packs()]
+        task_list = [p.to_metadata_dict() for p in list_task_packs()]
+        if args.as_json:
+            print(json.dumps({"hardware_packs": hw_list, "task_packs": task_list}, indent=2, ensure_ascii=False))
+        else:
+            print("Hardware Packs:")
+            for item in hw_list:
+                print(f"  - {item['pack_id']:24s} gpu={item['gpu_name']} ({item['sm_arch']}) entries={item['entry_count']} rules={item['diagnostic_rule_count']}")
+            print("Task Packs:")
+            for item in task_list:
+                print(f"  - {item['task_id']:24s} protocol={item['protocol_name']} entrypoint={item['entrypoint']} subroutes={item['initial_subroutes']}")
+        return 0
+    if args.command == "validate-pack":
+        errors = (
+            validate_hardware_pack(args.path)
+            if args.kind == "hardware"
+            else validate_task_pack(args.path)
+        )
+        if errors:
+            for err in errors:
+                print(f"[invalid] {err}", file=sys.stderr)
+            return 2
+        print(f"[valid] {args.kind} pack at {Path(args.path).resolve()}")
+        return 0
     if args.command == "compare":
         out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="kl-cli-"))
         results = run_three_way_comparison(base_dir=out_dir)

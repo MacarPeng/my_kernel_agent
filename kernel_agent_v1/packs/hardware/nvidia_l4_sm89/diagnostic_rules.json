@@ -1,0 +1,64 @@
+{
+  "rules": [
+    {
+      "rule_id": "l4-lmem-spill",
+      "bottleneck": "register_spill",
+      "when": {
+        "metric": "lmem_spill_bytes",
+        "op": ">",
+        "value": 0
+      },
+      "severity": "high",
+      "explanation_template": "Detected {value} B local memory spill on L4 (300 GB/s GDDR6); spills sharply inflate latency.",
+      "suggested_actions": [
+        "Reduce tile dimensions (BLOCK_K / BLOCK_V) or num_stages to cut register pressure",
+        "Split large unrolled accumulators or stage intermediate tiles in shared memory (<= 48 KiB static)"
+      ]
+    },
+    {
+      "rule_id": "l4-high-regs",
+      "bottleneck": "register_pressure",
+      "when": {
+        "metric": "registers_per_thread",
+        "op": ">",
+        "value": 128
+      },
+      "severity": "medium",
+      "explanation_template": "High register usage ({value} regs/thread > 128) restricts SM89 warp occupancy.",
+      "suggested_actions": [
+        "Tune num_warps and tile size to keep registers/thread <= 128",
+        "Avoid holding redundant FP32 copies across inner loops"
+      ]
+    },
+    {
+      "rule_id": "l4-dram-bound",
+      "bottleneck": "memory_bandwidth_bound",
+      "when": {
+        "metric": "dram_throughput_pct",
+        "op": ">=",
+        "value": 70.0
+      },
+      "severity": "high",
+      "explanation_template": "DRAM throughput at {value}% of L4 peak (~300 GB/s GDDR6) indicates memory-bandwidth bound execution.",
+      "suggested_actions": [
+        "Fuse auxiliary gating/normalization/epilogue kernels to eliminate global roundtrips",
+        "Improve L2 cache reuse (48 MB) via CTA swizzling and persistent state tiling"
+      ]
+    },
+    {
+      "rule_id": "l4-low-occupancy",
+      "bottleneck": "low_occupancy",
+      "when": {
+        "metric": "achieved_occupancy_pct",
+        "op": "<",
+        "value": 25.0
+      },
+      "severity": "medium",
+      "explanation_template": "Achieved warp occupancy ({value}%) is below 25%; latency hiding may be insufficient.",
+      "suggested_actions": [
+        "Check register count, shared memory per CTA, and grid size (ensure >= 58 CTAs to saturate L4 SMs)",
+        "Split work along head/V/K dimensions for short-sequence workloads"
+      ]
+    }
+  ]
+}

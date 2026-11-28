@@ -67,6 +67,11 @@ class DualResearch:
                 entry for entry in related
                 if entry["kind"] in ("ncu_parsed", "probe_result", "compiler_analysis")
             ]
+            matched_rules: list[dict[str, Any]] = []
+            obs_metrics = delivery.payload.get("observations")
+            matcher = getattr(getattr(wiki, "hardware_plugin", None), "match_diagnostic_rules", None)
+            if isinstance(obs_metrics, dict) and callable(matcher):
+                matched_rules = matcher(obs_metrics)
             payload = {
                 "wiki_lookup": lookup.to_dict(),
                 "measurement": measurement,
@@ -80,6 +85,11 @@ class DualResearch:
                 "version_deadline_s": deadline,
                 "available_diagnostics": kinds if deadline is not None else [],
             }
+            hw_pack = getattr(runtime, "hardware_pack", None)
+            if hw_pack is not None:
+                payload["hardware_spec"] = hw_pack.prompt_summary()
+            if matched_rules:
+                payload["matched_diagnostic_rules"] = matched_rules
             try:
                 parsed, usage = await _complete_json(self.client, [
                     LLMMessage("system", (

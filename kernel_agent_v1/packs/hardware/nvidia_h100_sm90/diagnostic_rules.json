@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {
+      "rule_id": "h100-lmem-spill",
+      "bottleneck": "register_spill",
+      "when": {
+        "metric": "lmem_spill_bytes",
+        "op": ">",
+        "value": 0
+      },
+      "severity": "high",
+      "explanation_template": "Local memory spill ({value} B) detected on SM90; reduce register footprint.",
+      "suggested_actions": [
+        "Lower tile size or enable warp-group register reallocation"
+      ]
+    },
+    {
+      "rule_id": "h100-high-regs",
+      "bottleneck": "register_pressure",
+      "when": {
+        "metric": "registers_per_thread",
+        "op": ">",
+        "value": 128
+      },
+      "severity": "medium",
+      "explanation_template": "Registers/thread ({value}) > 128 limits SM90 occupancy below 50%.",
+      "suggested_actions": [
+        "Reduce live tensor fragments or adjust num_stages"
+      ]
+    }
+  ]
+}

@@ -24,6 +24,7 @@ class KnowledgeEntry:
     version: str
     guidance: str
     keywords: tuple[str, ...] = ()
+    bottleneck_tags: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -38,9 +39,10 @@ class WikiLookupResult:
     hardware_entries: tuple[KnowledgeEntry, ...]
     route_context: dict[str, Any]
     timestamp: str
+    hardware_spec: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "lookup_id": self.lookup_id,
             "gpu_name": self.gpu_name,
             "direction_id": self.direction_id,
@@ -49,6 +51,9 @@ class WikiLookupResult:
             "route_context": self.route_context,
             "timestamp": self.timestamp,
         }
+        if self.hardware_spec:
+            out["hardware_spec"] = self.hardware_spec
+        return out
 
 
 class HardwareKnowledgePlugin:
@@ -59,12 +64,65 @@ class HardwareKnowledgePlugin:
         gpu_arch: str = "NVIDIA-H100-SXM",
         toolchain: str = "cuda-12.6/triton-3.1",
         entries: list[KnowledgeEntry] | None = None,
+        hardware_pack: Any | None = None,
+        extra_entries: tuple[KnowledgeEntry, ...] = (),
     ) -> None:
+        self.hardware_pack = hardware_pack
+        if hardware_pack is not None:
+            self.gpu_arch = hardware_pack.gpu_name
+            self.toolchain = toolchain or hardware_pack.default_toolchain
+            base_entries = list(hardware_pack.entries) + list(extra_entries)
+            self.entries: list[KnowledgeEntry] = (
+                list(entries) if entries is not None else base_entries
+            )
+            return
+
         self.gpu_arch = gpu_arch
         self.toolchain = toolchain
-        self.entries: list[KnowledgeEntry] = (
-            entries if entries is not None else self._default_entries(gpu_arch, toolchain)
+        if entries is not None:
+            self.entries = list(entries) + list(extra_entries)
+        else:
+            pack = self._try_load_builtin_pack(gpu_arch)
+            if pack is not None:
+                self.hardware_pack = pack
+                self.entries = list(pack.entries) + list(extra_entries)
+            else:
+                self.entries = self._default_entries(gpu_arch, toolchain) + list(extra_entries)
+
+    @staticmethod
+    def _try_load_builtin_pack(gpu_arch: str) -> Any | None:
+        try:
+            from kernel_agent_v1.plugins.registry import resolve_hardware_pack
+
+            return resolve_hardware_pack(gpu_arch, fallback_generic=False)
+        except Exception:
+            return None
+
+    @classmethod
+    def from_hardware_pack(
+        cls,
+        hardware_pack: Any,
+        *,
+        extra_entries: tuple[KnowledgeEntry, ...] = (),
+        toolchain: str | None = None,
+    ) -> "HardwareKnowledgePlugin":
+        """Construct a scoped HardwareKnowledgePlugin directly from a HardwarePack."""
+        return cls(
+            gpu_arch=hardware_pack.gpu_name,
+            toolchain=toolchain or hardware_pack.default_toolchain,
+            hardware_pack=hardware_pack,
+            extra_entries=extra_entries,
         )
+
+    def hardware_spec_summary(self) -> dict[str, Any]:
+        if self.hardware_pack is not None:
+            return self.hardware_pack.prompt_summary()
+        return {"gpu_name": self.gpu_arch, "toolchain": self.toolchain}
+
+    def match_diagnostic_rules(self, metrics: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.hardware_pack is not None:
+            return self.hardware_pack.match_diagnostic_rules(metrics)
+        return []
 
     @staticmethod
     def _default_entries(gpu_arch: str, toolchain: str) -> list[KnowledgeEntry]:
@@ -253,19 +311,58 @@ class HardwareKnowledgePlugin:
         self, gpu_name: str, terms: tuple[str, ...], limit: int = 4
     ) -> tuple[KnowledgeEntry, ...]:
         lowered = [t.lower() for t in terms if t]
+        gpu_norm = gpu_name.split(":")[0].strip().lower()
+        pack_aliases = (
+            {a.lower() for a in self.hardware_pack.all_aliases()}
+            if self.hardware_pack is not None
+            else {gpu_norm, self.gpu_arch.lower()}
+        )
         scored: list[tuple[int, KnowledgeEntry]] = []
         for entry in self.entries:
-            arch_match = 1 if (entry.gpu_arch == gpu_name or gpu_name in entry.gpu_arch) else 0
+            entry_arch = entry.gpu_arch.strip().lower()
+            is_portable = entry_arch in ("*", "portable", "generic", "all")
+            arch_match = (
+                1
+                if (
+                    is_portable
+                    or entry_arch == gpu_norm
+                    or gpu_norm in entry_arch
+                    or entry_arch in pack_aliases
+                )
+                else 0
+            )
+            # Enforce strict cross-architecture isolation when backed by an explicit HardwarePack
+            if self.hardware_pack is not None and not is_portable and not arch_match:
+                continue
             text = " ".join(
-                [entry.topic, entry.guidance, entry.scope, *entry.keywords]
+                [
+                    entry.topic,
+                    entry.guidance,
+                    entry.scope,
+                    *entry.keywords,
+                    *entry.bottleneck_tags,
+                ]
             ).lower()
             kw_hits = sum(1 for t in lowered if t in text)
-            score = arch_match * 2 + kw_hits * 3
+            tag_hits = sum(
+                1 for t in lowered if any(t == bt.lower() for bt in entry.bottleneck_tags)
+            )
+            score = arch_match * 2 + kw_hits * 3 + tag_hits * 4
             if score > 0 or not lowered:
                 scored.append((score, entry))
         scored.sort(key=lambda item: (-item[0], item[1].entry_id))
         if not scored and self.entries:
-            return tuple(self.entries[:limit])
+            eligible = (
+                [
+                    e
+                    for e in self.entries
+                    if e.gpu_arch.strip().lower() in ("*", "portable", "generic", "all")
+                    or e.gpu_arch.strip().lower() in pack_aliases
+                ]
+                if self.hardware_pack is not None
+                else self.entries
+            )
+            return tuple((eligible or self.entries)[:limit])
         return tuple(entry for _, entry in scored[:limit])
 
 
@@ -637,6 +734,11 @@ class KernelWiki:
             terms.append(direction_id)
 
         hw_entries = self.hardware_plugin.query(gpu_name, tuple(terms))
+        hw_spec = (
+            self.hardware_plugin.hardware_spec_summary()
+            if self.hardware_plugin.hardware_pack is not None
+            else {}
+        )
         res = WikiLookupResult(
             lookup_id=lookup_id,
             gpu_name=gpu_name,
@@ -645,6 +747,7 @@ class KernelWiki:
             hardware_entries=hw_entries,
             route_context=route_ctx,
             timestamp=timestamp,
+            hardware_spec=hw_spec,
         )
         self.valid_lookups[lookup_id] = res
         return res

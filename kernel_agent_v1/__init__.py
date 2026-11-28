@@ -7,6 +7,7 @@ from kernel_agent_v1.backends import (
     SimulatedExecutionBackend,
     parse_ncu_csv,
 )
+from kernel_agent_v1.campaign import RouteCampaign
 from kernel_agent_v1.clock import Clock, RealClock, SimClock
 from kernel_agent_v1.llm import (
     DeepSeekClient,
@@ -16,6 +17,20 @@ from kernel_agent_v1.llm import (
     LLMClient,
     LLMNotConfiguredError,
     ScriptedDeepSeekClient,
+)
+from kernel_agent_v1.plugins import (
+    DiagnosticRule,
+    HardwarePack,
+    RouteTemplate,
+    TaskPack,
+    list_hardware_packs,
+    list_task_packs,
+    load_hardware_pack,
+    load_task_pack,
+    resolve_hardware_pack,
+    resolve_task_pack,
+    validate_hardware_pack,
+    validate_task_pack,
 )
 from kernel_agent_v1.protocol import (
     BudgetConfig,
@@ -37,19 +52,32 @@ __all__ = [
     "DeepSeekCoderAdapter",
     "DeepSeekConfig",
     "DeepSeekResearcherAdapter",
+    "DiagnosticRule",
     "DynamicScheduler",
     "Event",
+    "HardwarePack",
     "LLMClient",
     "LLMNotConfiguredError",
     "LocalSubprocessBackend",
     "PackageManifest",
     "RealClock",
     "RealSingleGpuBackend",
+    "RouteCampaign",
+    "RouteTemplate",
     "RuntimeConfig",
     "SchedulingDecision",
     "ScriptedDeepSeekClient",
     "SimClock",
     "SimulatedExecutionBackend",
+    "TaskPack",
     "TaskSpec",
+    "list_hardware_packs",
+    "list_task_packs",
+    "load_hardware_pack",
+    "load_task_pack",
     "parse_ncu_csv",
+    "resolve_hardware_pack",
+    "resolve_task_pack",
+    "validate_hardware_pack",
+    "validate_task_pack",
 ]

@@ -251,21 +251,38 @@ class DeepSeekResearcherAdapter:
     """Translates EvidenceDelivery + Wiki lookup into validated Leader/Researcher commands."""
 
     def __init__(
-        self, llm: LLMClient, leader: Leader, *, task_definition: dict[str, Any] | None = None
+        self,
+        llm: LLMClient,
+        leader: Leader,
+        *,
+        task_definition: dict[str, Any] | None = None,
+        task_pack: Any | None = None,
+        hardware_pack: Any | None = None,
     ) -> None:
         self.llm = llm
         self.leader = leader
-        self.task_definition = task_definition
+        self.task_pack = task_pack
+        self.hardware_pack = hardware_pack or getattr(leader.wiki.hardware_plugin, "hardware_pack", None)
+        self.task_definition = (
+            task_definition
+            if task_definition is not None
+            else (task_pack.definition if task_pack is not None else None)
+        )
 
     async def propose_branch(self, context: dict[str, Any]) -> tuple[dict[str, Any], LLMUsage]:
-        return await _complete_json(self.llm, [
-            LLMMessage("system", (
-                "All known GDN optimization branches have stopped. Propose one new, testable "
+        branch_prompt = (
+            self.task_pack.spec.prompt_requirements.branch_discovery_prompt
+            if self.task_pack is not None
+            else (
+                "All known optimization branches have stopped. Propose one new, testable "
                 "optimization mechanism distinct from every listed route. Return a JSON object "
                 "with parent_direction_id, hypothesis, mechanism, falsification_test, and receipt_id. "
                 "Use an existing parent and a supplied receipt from that route. "
                 "Use the full benchmark and reference correctness to test the hypothesis."
-            )),
+            )
+        )
+        return await _complete_json(self.llm, [
+            LLMMessage("system", branch_prompt),
             LLMMessage("user", json.dumps(context, ensure_ascii=False)),
         ])
 
@@ -296,18 +313,27 @@ class DeepSeekResearcherAdapter:
             timestamp=self.leader.clock.now_iso(),
         )
 
+        entrypoint_file = (
+            self.task_pack.spec.entrypoint_file if self.task_pack is not None else "kernel.py"
+        )
+        default_allowed_paths = (
+            list(self.task_pack.spec.interface.allowed_paths)
+            if self.task_pack is not None
+            else ["kernel.py"]
+        )
         sys_prompt = (
             "You are a KernelLab Researcher optimizing kernels. "
             "Separate observation, explanation, prediction, and emit valid JSON with keys: "
             "observation, explanation, prediction, hypothesis, command_kind "
             "(one of implement_kernel, write_ncu_capture, write_probe, write_compiler_analysis), "
-            "instruction, deliverable, allowed_paths (use ['kernel.py'] for implement_kernel), "
+            f"instruction, deliverable, allowed_paths (use {json.dumps(default_allowed_paths)} for implement_kernel), "
             "workload_ids, preserve_target (false for implement_kernel). "
-            "When provided, task_definition specifies the required kernel interface and semantics. "
+            "When provided, task_definition and task_requirements specify the required kernel interface and semantics, "
+            "and hardware_spec specifies the exact target GPU boundaries. "
             'Example JSON: {"observation":"W1 long cases are slow","explanation":"launch overhead",'
             '"prediction":"fewer launches reduce latency","hypothesis":"fuse the gating step",'
-            '"command_kind":"implement_kernel","instruction":"fuse gating and update",'
-            '"deliverable":"kernel.py","allowed_paths":["kernel.py"],"workload_ids":[],"preserve_target":false}'
+            f'"command_kind":"implement_kernel","instruction":"fuse gating and update",'
+            f'"deliverable":"{entrypoint_file}","allowed_paths":{json.dumps(default_allowed_paths)},"workload_ids":[],"preserve_target":false}}'
         )
         user_payload = {
             "research_id": rid,
@@ -329,6 +355,10 @@ class DeepSeekResearcherAdapter:
                 "artifact_id": default_target.artifact_id,
             },
         }
+        if self.task_pack is not None:
+            user_payload["task_requirements"] = self.task_pack.prompt_requirements_dict()
+        if self.hardware_pack is not None:
+            user_payload["hardware_spec"] = self.hardware_pack.prompt_summary()
         if generation_feedback:
             user_payload["previous_generation_failure"] = generation_feedback
             sys_prompt += " Address the previous generation failure in your new plan."
@@ -471,7 +501,7 @@ class DeepSeekResearcherAdapter:
             workload_ids=tuple(parsed.get("workload_ids", ())),
             allowed_paths=(
                 tuple(repair_context["files"]) if repair_context is not None
-                else ("kernel.py",) if parent_files is not None
+                else tuple(default_allowed_paths) if parent_files is not None
                 else tuple(parsed.get("allowed_paths", ()))
             ),
             preserve_target=(
@@ -486,11 +516,23 @@ class DeepSeekCoderAdapter:
     """Translates Leader Command into constraint-checked immutable CodePackage via DeepSeek."""
 
     def __init__(
-        self, llm: LLMClient, coder: Coder, *, task_definition: dict[str, Any] | None = None
+        self,
+        llm: LLMClient,
+        coder: Coder,
+        *,
+        task_definition: dict[str, Any] | None = None,
+        task_pack: Any | None = None,
+        hardware_pack: Any | None = None,
     ) -> None:
         self.llm = llm
         self.coder = coder
-        self.task_definition = task_definition
+        self.task_pack = task_pack
+        self.hardware_pack = hardware_pack
+        self.task_definition = (
+            task_definition
+            if task_definition is not None
+            else (task_pack.definition if task_pack is not None else None)
+        )
 
     async def implement(
         self,
@@ -500,19 +542,34 @@ class DeepSeekCoderAdapter:
         parent_files: dict[str, str] | None = None,
         content_addressed: bool = False,
     ) -> tuple[Event, CodePackage | None, LLMUsage]:
+        entrypoint_file = (
+            self.task_pack.spec.entrypoint_file if self.task_pack is not None else "kernel.py"
+        )
+        allowed_imports = (
+            ", ".join(self.task_pack.spec.interface.allowed_top_level_imports)
+            if self.task_pack is not None
+            else "triton, torch, math, typing, functools"
+        )
+        artifact_prefix = (
+            self.task_pack.spec.artifact_prefix if self.task_pack is not None else "gdn"
+        )
         sys_prompt = (
             "You are KernelLab Coder. Output valid JSON with keys: artifact_id, entrypoint "
-            "('kernel.py' for implement_kernel), files (dict of rel_path -> complete Python code), "
-            "executable_stages. Strictly stay inside allowed_paths. Only import from "
-            "triton, torch, math, typing, functools (no os/sys/eval/open). For implement_kernel, "
-            "follow task_definition when provided, including the Python callable, tensor shapes, "
-            "dtypes, layouts and implementation rules. Use inputs and outputs in listed order. "
-            'Example JSON shape: {"artifact_id":"optimized-kernel","entrypoint":"kernel.py",'
-            '"files":{"kernel.py":"<complete implementation>"}}'
+            f"('{entrypoint_file}' for implement_kernel), files (dict of rel_path -> complete Python code), "
+            f"executable_stages. Strictly stay inside allowed_paths. Only import from "
+            f"{allowed_imports} (no os/sys/eval/open). For implement_kernel, "
+            "follow task_definition and task_requirements when provided, including the Python callable, "
+            "tensor shapes, dtypes, layouts and implementation rules. Use inputs and outputs in listed order. "
+            f'Example JSON shape: {{"artifact_id":"optimized-kernel","entrypoint":"{entrypoint_file}",'
+            f'"files":{{"{entrypoint_file}":"<complete implementation>"}}}}'
         )
         user_payload = command.to_dict()
         if self.task_definition is not None:
             user_payload["task_definition"] = self.task_definition
+        if self.task_pack is not None:
+            user_payload["task_requirements"] = self.task_pack.prompt_requirements_dict()
+        if self.hardware_pack is not None:
+            user_payload["hardware_spec"] = self.hardware_pack.prompt_summary()
         if repair_context is not None:
             user_payload["repair_context"] = repair_context
             sys_prompt += (
@@ -540,8 +597,8 @@ class DeepSeekCoderAdapter:
                 })
                 return evt, pkg, usage
             contents = json.dumps(
-                [parsed.get("entrypoint") or "kernel.py", files], sort_keys=True
+                [parsed.get("entrypoint") or entrypoint_file, files], sort_keys=True
             ).encode()
-            parsed["artifact_id"] = "gdn-" + hashlib.sha256(contents).hexdigest()
+            parsed["artifact_id"] = f"{artifact_prefix}-" + hashlib.sha256(contents).hexdigest()
         evt, pkg = self.coder.execute_command(command, provided_spec=parsed)
         return evt, pkg, usage

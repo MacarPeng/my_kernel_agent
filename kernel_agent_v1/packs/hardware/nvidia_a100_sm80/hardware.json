@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "nvidia-a100-sm80",
+  "aliases": [
+    "NVIDIA-A100-SXM",
+    "NVIDIA-A100",
+    "A100",
+    "sm80"
+  ],
+  "vendor": "nvidia",
+  "gpu_name": "NVIDIA-A100-SXM",
+  "arch_family": "Ampere",
+  "compute_capability": "8.0",
+  "sm_arch": "sm80",
+  "default_toolchain": "cuda-12.6/triton-3.1",
+  "specs": {
+    "sm_count": 108,
+    "memory_gb": 80,
+    "memory_type": "HBM2e",
+    "peak_memory_bandwidth_gb_s": 2039.0,
+    "l2_cache_mb": 40.0,
+    "smem_per_sm_kib": 164,
+    "registers_per_sm": 65536,
+    "max_warps_per_sm": 64
+  },
+  "capabilities": {
+    "supported": [
+      "bf16_tensor_core",
+      "tf32_tensor_core",
+      "cp_async_sm80"
+    ],
+    "unsupported": [
+      "fp8_tensor_core",
+      "tma",
+      "wgmma",
+      "thread_block_cluster"
+    ]
+  },
+  "profiler": {
+    "tool": "ncu"
+  }
+}

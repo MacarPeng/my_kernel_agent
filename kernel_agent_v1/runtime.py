@@ -116,25 +116,57 @@ class KernelLabRuntime:
         config: RuntimeConfig | None = None,
         clock: Clock | None = None,
         backend: ExecutionBackend | None = None,
+        *,
+        hardware_pack: Any | None = None,
+        task_pack: Any | None = None,
+        use_measured_baselines: bool = False,
     ) -> None:
         self.config = config or RuntimeConfig()
+        self.hardware_pack = hardware_pack
+        self.task_pack = task_pack
+        if hardware_pack is not None:
+            if not config or not config.gpu_name:
+                self.config.gpu_name = hardware_pack.gpu_name
+        if task_pack is not None:
+            self.config.protocol_name = task_pack.spec.protocol_name
+            self.config.num_benchmark_blocks = task_pack.spec.evaluation.num_blocks
         self.clock = clock or SimClock()
         self.store = RunStore(run_dir)
         self.timeline = PipelineTimeline(self.clock)
-        self.evaluator = TrustedEvaluator(
-            protocol=self.config.protocol_name,
-            device_id=f"{self.config.gpu_name}:0",
-            total_cases=self.config.num_benchmark_blocks * self.config.cases_per_block,
-            num_blocks=self.config.num_benchmark_blocks,
-            min_gain_threshold=self.config.min_gain_threshold,
-        )
+        if task_pack is not None:
+            self.evaluator = TrustedEvaluator.from_task_pack(
+                task_pack,
+                device_id=f"{self.config.gpu_name}:0",
+                min_gain_threshold=self.config.min_gain_threshold,
+                use_measured_baselines=use_measured_baselines,
+            )
+        else:
+            self.evaluator = TrustedEvaluator(
+                protocol=self.config.protocol_name,
+                device_id=f"{self.config.gpu_name}:0",
+                total_cases=self.config.num_benchmark_blocks * self.config.cases_per_block,
+                num_blocks=self.config.num_benchmark_blocks,
+                min_gain_threshold=self.config.min_gain_threshold,
+                use_measured_baselines=use_measured_baselines,
+            )
         self.backend = backend or SimulatedExecutionBackend(self.evaluator)
-        self.wiki = KernelWiki(
-            hardware_plugin=HardwareKnowledgePlugin(
-                gpu_arch=self.config.gpu_name,
+        extra_knowledge = (
+            tuple(task_pack.knowledge_entries) if task_pack is not None else ()
+        )
+        if hardware_pack is not None:
+            hw_plugin = HardwareKnowledgePlugin.from_hardware_pack(
+                hardware_pack,
+                extra_entries=extra_knowledge,
                 toolchain=self.config.toolchain,
             )
-        )
+        else:
+            hw_plugin = HardwareKnowledgePlugin(
+                gpu_arch=self.config.gpu_name,
+                toolchain=self.config.toolchain,
+                extra_entries=extra_knowledge,
+            )
+            self.hardware_pack = hw_plugin.hardware_pack
+        self.wiki = KernelWiki(hardware_plugin=hw_plugin)
         self.wiki.route_tree.min_gain_threshold = self.config.min_gain_threshold
         self.wiki.route_tree.stagnation_limit = self.config.stagnation_limit
 
@@ -149,6 +181,9 @@ class KernelLabRuntime:
             run_id=self.config.run_id,
             clock=self.clock,
             wiki=self.wiki,
+            source_validator=(
+                task_pack.validate_sources if task_pack is not None else None
+            ),
         )
         self.controller = Controller(
             config=self.config,

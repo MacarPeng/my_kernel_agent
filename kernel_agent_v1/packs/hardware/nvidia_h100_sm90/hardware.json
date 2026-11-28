@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "nvidia-h100-sm90",
+  "aliases": [
+    "NVIDIA-H100-SXM",
+    "NVIDIA-H100",
+    "H100",
+    "sm90"
+  ],
+  "vendor": "nvidia",
+  "gpu_name": "NVIDIA-H100-SXM",
+  "arch_family": "Hopper",
+  "compute_capability": "9.0",
+  "sm_arch": "sm90",
+  "default_toolchain": "cuda-12.6/triton-3.1",
+  "specs": {
+    "sm_count": 132,
+    "memory_gb": 80,
+    "memory_type": "HBM3",
+    "peak_memory_bandwidth_gb_s": 3350.0,
+    "l2_cache_mb": 50.0,
+    "smem_per_sm_kib": 228,
+    "registers_per_sm": 65536,
+    "max_warps_per_sm": 64
+  },
+  "capabilities": {
+    "supported": [
+      "bf16_tensor_core",
+      "fp8_tensor_core",
+      "tma",
+      "wgmma",
+      "thread_block_cluster",
+      "dsm"
+    ],
+    "unsupported": [
+      "blackwell_tmem",
+      "tcgen05",
+      "nvfp4"
+    ]
+  },
+  "profiler": {
+    "tool": "ncu"
+  }
+}

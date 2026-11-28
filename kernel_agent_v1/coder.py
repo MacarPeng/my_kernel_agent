@@ -54,6 +54,7 @@ class Coder:
         wiki: KernelWiki | None = None,
         implementation_fn: Callable[[Command], dict[str, Any]] | None = None,
         enforce_gdn_abi: bool = False,
+        source_validator: Callable[[dict[str, str]], list[str]] | None = None,
     ) -> None:
         self.packages_dir = Path(packages_dir)
         self.packages_dir.mkdir(parents=True, exist_ok=True)
@@ -62,6 +63,7 @@ class Coder:
         self.wiki = wiki
         self.implementation_fn = implementation_fn
         self.enforce_gdn_abi = enforce_gdn_abi
+        self.source_validator = source_validator
         self._pkg_seq = 0
         self._evt_seq = 0
         self.packages: dict[str, CodePackage] = {}
@@ -137,11 +139,14 @@ class Coder:
                 f"workload_ids mismatch: {workload_ids} != {constraints.workload_ids}"
             )
 
-        # 6. Optional strict GDN ABI & AST safety check (adapted from kernel_lab/tasks/gdn/solution.py)
-        if self.enforce_gdn_abi and command.head.kind == CommandKind.IMPLEMENT_KERNEL.value:
-            from kernel_agent_v1.gdn_task import validate_gdn_candidate_sources
+        # 6. Pluggable task source validator (or legacy GDN ABI & AST safety check)
+        if command.head.kind == CommandKind.IMPLEMENT_KERNEL.value:
+            if self.source_validator is not None:
+                violations.extend(self.source_validator(files))
+            elif self.enforce_gdn_abi:
+                from kernel_agent_v1.gdn_task import validate_gdn_candidate_sources
 
-            violations.extend(validate_gdn_candidate_sources(files))
+                violations.extend(validate_gdn_candidate_sources(files))
 
         return ConstraintCheckResult(
             passed=len(violations) == 0,

@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "nvidia-rtx6000-ada-sm89",
+  "aliases": [
+    "NVIDIA-RTX-6000-Ada",
+    "RTX-6000-Ada",
+    "NVIDIA-L40S",
+    "L40S"
+  ],
+  "vendor": "nvidia",
+  "gpu_name": "NVIDIA-RTX-6000-Ada",
+  "arch_family": "Ada Lovelace",
+  "compute_capability": "8.9",
+  "sm_arch": "sm89",
+  "default_toolchain": "cuda-12.6/triton-3.1",
+  "specs": {
+    "sm_count": 142,
+    "memory_gb": 48,
+    "memory_type": "GDDR6 ECC",
+    "peak_memory_bandwidth_gb_s": 960.0,
+    "l2_cache_mb": 96.0,
+    "smem_per_sm_kib": 100,
+    "static_smem_per_block_kib": 48,
+    "max_optin_smem_per_block_kib": 99,
+    "registers_per_sm": 65536,
+    "max_warps_per_sm": 48,
+    "max_blocks_per_sm": 24
+  },
+  "capabilities": {
+    "supported": [
+      "bf16_tensor_core",
+      "tf32_tensor_core",
+      "fp8_tensor_core",
+      "cp_async_sm80"
+    ],
+    "unsupported": [
+      "tma",
+      "wgmma",
+      "thread_block_cluster",
+      "dsm",
+      "blackwell_tmem",
+      "tcgen05"
+    ]
+  },
+  "profiler": {
+    "tool": "ncu"
+  }
+}

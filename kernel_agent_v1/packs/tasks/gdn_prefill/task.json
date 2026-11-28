@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0",
+  "task_id": "gdn-prefill",
+  "aliases": [
+    "gdn_prefill",
+    "gdn",
+    "gdn_prefill_qk4_v8_d128_k_last"
+  ],
+  "display_name": "GDN Prefill (qk4_v8_d128 k-last)",
+  "protocol_name": "gdn-unified-v2",
+  "definition_file": "definition.json",
+  "workloads_file": "workloads.jsonl",
+  "seed_dir": "seed",
+  "entrypoint_file": "kernel.py",
+  "entrypoint_symbol": "run",
+  "artifact_prefix": "gdn",
+  "seed_artifact_id": "art-seed-v0",
+  "interface": {
+    "required_args": [
+      "q",
+      "k",
+      "v",
+      "state",
+      "A_log",
+      "a",
+      "dt_bias",
+      "b",
+      "cu_seqlens",
+      "scale"
+    ],
+    "allowed_paths": [
+      "kernel.py"
+    ],
+    "allowed_top_level_imports": [
+      "triton",
+      "torch",
+      "math",
+      "typing",
+      "functools"
+    ],
+    "forbidden_calls": [
+      "eval",
+      "exec",
+      "compile",
+      "__import__",
+      "open",
+      "input",
+      "breakpoint"
+    ],
+    "forbid_relative_imports": false
+  },
+  "correctness": {
+    "rtol": 0.01,
+    "atol": 0.01,
+    "notes": "Do not lower task precision or tolerances to gain speed; keep state accumulation in FP32."
+  },
+  "evaluation": {
+    "num_blocks": 4,
+    "default_timing_baseline": "fla",
+    "supported_timing_baselines": [
+      "fla",
+      "reference"
+    ],
+    "baseline_artifact_id": "fla-baseline",
+    "runner_module": "kernel_agent_v1.gdn_gpu_runner",
+    "candidate_failure_statuses": [
+      "compile_failed",
+      "candidate_failed",
+      "numerical_failed"
+    ]
+  },
+  "prompt_requirements": {
+    "objective": "Optimize GDN prefill k-last kernel on target GPU using official gdn-unified-v2 workloads",
+    "researcher_rules": [
+      "Preserve exact entrypoint run(q, k, v, state, A_log, a, dt_bias, b, cu_seqlens, scale) and k-last state layout [N, H, V, K].",
+      "Compute every V head independently (GVA: Q/K heads map via h // (num_v_heads // num_q_heads)).",
+      "Do not lower numeric precision or skip edge-case sequence lengths."
+    ],
+    "coder_rules": [
+      "Strictly stay inside allowed_paths (['kernel.py']) and allowed_top_level_imports.",
+      "Return complete, self-contained executable Python/Triton source matching task_definition."
+    ],
+    "branch_discovery_prompt": "All known optimization branches for this task have stopped. Propose one new, testable optimization mechanism distinct from every listed route. Return a JSON object with parent_direction_id, hypothesis, mechanism, falsification_test, and receipt_id. Use an existing parent and a supplied receipt from that route. Use the full benchmark and reference correctness to test the hypothesis."
+  },
+  "campaign": {
+    "root_route_id": "gdn-prefill-main",
+    "root_hypothesis": "Optimize GDN prefill k-last kernel on target GPU using official gdn-unified-v2 workloads",
+    "discovered_prefix": "gdn-discovered",
+    "initial_subroutes": [
+      {
+        "direction_id": "gdn-state-tiling",
+        "hypothesis": "Build and tune a fused Triton recurrent kernel with independent V-axis state tiles.",
+        "priority": 1.0
+      },
+      {
+        "direction_id": "gdn-short-prefill",
+        "hypothesis": "Improve short-prefill latency with a low-overhead size-specialized recurrent path.",
+        "priority": 1.0
+      },
+      {
+        "direction_id": "gdn-chunked-recurrence",
+        "hypothesis": "Parallelize long sequences over time using an exact chunked delta-rule recurrence.",
+        "priority": 1.0
+      },
+      {
+        "direction_id": "gdn-ragged-mapping",
+        "hypothesis": "Improve work assignment for variable-length sequences and uneven batch shapes.",
+        "priority": 1.0
+      },
+      {
+        "direction_id": "gdn-state-layout",
+        "hypothesis": "Improve state memory access and register pressure by changing internal layout or staging.",
+        "priority": 1.0
+      },
+      {
+        "direction_id": "gdn-gate-fusion",
+        "hypothesis": "Reduce gating overhead and repeated decay/beta work without changing the recurrence.",
+        "priority": 1.0
+      }
+    ]
+  }
+}

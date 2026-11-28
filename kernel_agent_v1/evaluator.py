@@ -130,6 +130,32 @@ class TrustedEvaluator:
         }
 
     @classmethod
+    def from_task_pack(
+        cls,
+        task_pack: Any,
+        device_id: str = "NVIDIA-L4:0",
+        min_gain_threshold: float = 0.01,
+        use_measured_baselines: bool = False,
+    ) -> "TrustedEvaluator":
+        """Construct TrustedEvaluator driven by any pluggable TaskPack."""
+        blocks = task_pack.load_workblocks()
+        ordered_block_ids = sorted(
+            blocks.keys(),
+            key=lambda b: (int(b[1:]) if b.startswith("W") and b[1:].isdigit() else 999, b),
+        )
+        uuids = tuple(uid for b in ordered_block_ids for uid in blocks[b])
+        return cls(
+            protocol=task_pack.spec.protocol_name,
+            device_id=device_id,
+            total_cases=len(uuids),
+            num_blocks=len(ordered_block_ids),
+            min_gain_threshold=min_gain_threshold,
+            uuids=uuids,
+            blocks=blocks,
+            use_measured_baselines=use_measured_baselines,
+        )
+
+    @classmethod
     def from_official_gdn_dataset(
         cls,
         device_id: str = "NVIDIA-L4:0",
