@@ -20,12 +20,12 @@ import sys
 import traceback
 from typing import Any
 
-from kernel_agent_v1.backends import parse_ncu_csv
 from kernel_agent_v1.gdn_task import (
     load_official_definition,
     load_official_workloads,
     stratified_split_workblocks,
 )
+from kernel_agent_v1.ncu import parse_ncu_report_payload, run_bounded_ncu_capture
 from kernel_agent_v1.protocol import BudgetConfig
 
 FLA_COMMIT = "9c8e42e762fce087c27b673af4922795d9edb85e"
@@ -338,22 +338,6 @@ def _run_benchmark_block(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
 
 def _run_ncu_capture(inputs: dict[str, Any]) -> dict[str, Any]:
     cand_path = Path(inputs["candidate_path"])
-    tree = ast.parse(cand_path.read_text(encoding="utf-8"))
-    triton_kernels = [
-        node.name for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and any(
-            isinstance(decorator, ast.Attribute)
-            and isinstance(decorator.value, ast.Name)
-            and decorator.value.id == "triton" and decorator.attr == "jit"
-            for decorator in node.decorator_list
-        )
-    ]
-    target_kernel = triton_kernels[0] if len(triton_kernels) == 1 else None
-    kernel_filter = (
-        ["--kernel-name-base", "function", "--kernel-name", f"regex:^{re.escape(target_kernel)}$"]
-        if target_kernel else []
-    )
     probe_code = (
         f"import torch; from pathlib import Path; "
         f"from kernel_agent_v1.gdn_gpu_runner import _load_python_entrypoint, _make_deterministic_gdn_inputs; "
@@ -367,51 +351,18 @@ def _run_ncu_capture(inputs: dict[str, Any]) -> dict[str, Any]:
         f"torch.cuda.cudart().cudaProfilerStart(); mod.run(*args); "
         f"torch.cuda.synchronize(); torch.cuda.cudart().cudaProfilerStop()"
     )
-    cmd = [
-        "ncu",
-        "--csv",
-        "--profile-from-start",
-        "off",
-        "--metrics",
-        "launch__registers_per_thread,smsp__sass_lmem_bytes_per_thread.sum,sm__warps_active.avg.pct_of_peak_sustained_active",
-        "--launch-count",
-        "1",
-        *kernel_filter,
-        sys.executable,
-        "-c",
-        probe_code,
-    ]
     timeout_s = float(inputs.get("timeout_s", BudgetConfig.default_job_timeout_s))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
-    if proc.returncode != 0:
-        return {
-            "raw_ncu_report": {
-                "version_id": inputs.get("version_id"),
-                "artifact_id": inputs.get("artifact_id"),
-                "error": proc.stderr[-1000:],
-                "raw_counters": {},
-            }
-        }
-    return {"raw_ncu_report": {
-        "csv": proc.stdout,
-        "stderr": proc.stderr,
-        "requested_kernel": target_kernel,
-    }}
+    return run_bounded_ncu_capture(
+        probe_code,
+        cand_path,
+        timeout_s=timeout_s,
+        version_id=inputs.get("version_id"),
+        artifact_id=inputs.get("artifact_id"),
+    )
 
 
 def _parse_ncu_report(inputs: dict[str, Any]) -> dict[str, Any]:
-    raw = inputs["raw_ncu_report"]
-    if raw.get("error"):
-        return {"observations": {"error": raw["error"]}}
-    if "csv" in raw:
-        observations = parse_ncu_csv(raw["csv"])
-        observations["requested_kernel"] = raw.get("requested_kernel")
-        observations["capture_scope"] = "named_kernel" if raw.get("requested_kernel") else "first_launch"
-    else:
-        observations = dict(raw)
-    if not observations.get("counters", observations.get("raw_counters")):
-        observations.setdefault("error", "NCU report contains no usable counters")
-    return {"observations": observations}
+    return parse_ncu_report_payload(inputs["raw_ncu_report"])
 
 
 def _run_abba_retest(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:

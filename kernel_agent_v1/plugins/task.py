@@ -123,6 +123,7 @@ def validate_python_sources(
     forbidden_calls = frozenset(interface.forbidden_calls)
     local_modules = {PurePosixPath(p).stem for p in files}
     entry_fn: ast.FunctionDef | None = None
+    entry_class: ast.ClassDef | None = None
     has_entry_file = False
 
     for rel_path, content in sorted(files.items()):
@@ -143,6 +144,14 @@ def validate_python_sources(
                     n
                     for n in tree.body
                     if isinstance(n, ast.FunctionDef) and n.name == entrypoint_symbol
+                ),
+                None,
+            )
+            entry_class = next(
+                (
+                    n
+                    for n in tree.body
+                    if isinstance(n, ast.ClassDef) and n.name == entrypoint_symbol
                 ),
                 None,
             )
@@ -178,33 +187,52 @@ def validate_python_sources(
 
     if not has_entry_file:
         violations.append(f"missing required {entrypoint_file} file")
-    elif entry_fn is None:
+    elif entry_fn is None and entry_class is None:
         args_desc = ", ".join(interface.required_args)
         violations.append(
             f"{entrypoint_file} must define {entrypoint_symbol}({args_desc})"
         )
     else:
-        if interface.required_args:
-            arg_names = [a.arg for a in entry_fn.args.args]
-            expected = list(interface.required_args)
-            if arg_names != expected or entry_fn.args.vararg or entry_fn.args.kwarg:
+        target_fn = entry_fn
+        is_method = False
+        if entry_class is not None and target_fn is None:
+            is_method = True
+            target_fn = next(
+                (
+                    n
+                    for n in entry_class.body
+                    if isinstance(n, ast.FunctionDef) and n.name == "forward"
+                ),
+                None,
+            )
+            if target_fn is None:
                 violations.append(
-                    f"{entrypoint_file}::{entrypoint_symbol} signature {arg_names} "
-                    f"!= required ABI {expected}"
+                    f"{entrypoint_file}::{entrypoint_symbol} must define forward(self, ...)"
                 )
-        body = [
-            n
-            for n in entry_fn.body
-            if not (
-                isinstance(n, ast.Expr)
-                and isinstance(n.value, ast.Constant)
-                and isinstance(n.value.value, str)
-            )
-        ]
-        if not body or all(isinstance(n, (ast.Pass, ast.Raise)) for n in body):
-            violations.append(
-                f"{entrypoint_file}::{entrypoint_symbol} body is empty or unfinished"
-            )
+        if target_fn is not None:
+            if interface.required_args:
+                raw_args = [a.arg for a in target_fn.args.args]
+                arg_names = raw_args[1:] if (is_method and raw_args and raw_args[0] == "self") else raw_args
+                expected = list(interface.required_args)
+                if arg_names != expected or target_fn.args.vararg or target_fn.args.kwarg:
+                    sig_label = f"{entrypoint_symbol}.forward" if is_method else entrypoint_symbol
+                    violations.append(
+                        f"{entrypoint_file}::{sig_label} signature {arg_names} "
+                        f"!= required ABI {expected}"
+                    )
+            body = [
+                n
+                for n in target_fn.body
+                if not (
+                    isinstance(n, ast.Expr)
+                    and isinstance(n.value, ast.Constant)
+                    and isinstance(n.value.value, str)
+                )
+            ]
+            if not body or all(isinstance(n, (ast.Pass, ast.Raise)) for n in body):
+                violations.append(
+                    f"{entrypoint_file}::{entrypoint_symbol} body is empty or unfinished"
+                )
 
     return violations
 

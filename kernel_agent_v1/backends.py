@@ -642,47 +642,9 @@ class LocalSubprocessBackend(ExecutionBackend):
 
 def parse_ncu_csv(csv_text: str) -> dict[str, Any]:
     """Parse NVIDIA Nsight Compute (`ncu --csv`) counter output into structured observations."""
-    metrics: dict[str, float] = {}
-    kernels: set[str] = set()
-    lines = (line for line in csv_text.splitlines() if line.strip() and not line.lstrip().startswith("=="))
-    reader = csv.DictReader(lines)
-    for row in reader:
-        kernel = (row.get("Kernel Name") or "").strip()
-        if kernel:
-            kernels.add(kernel)
-        name = (row.get("Metric Name") or "").strip()
-        val_raw = (row.get("Metric Value") or "").replace(",", "").strip()
-        if not name or not val_raw:
-            continue
-        try:
-            value = float(val_raw)
-        except ValueError:
-            continue
-        if math.isfinite(value):
-            metrics[name] = value
+    from kernel_agent_v1.ncu import parse_ncu_csv_rich
 
-    if len(kernels) > 1:
-        return {"kernel_names": sorted(kernels), "counters": {},
-                "error": "NCU report includes multiple kernels; per-kernel attribution is required"}
-    if not metrics:
-        return {"kernel_names": sorted(kernels), "counters": {},
-                "error": "NCU report contains no usable counters"}
-
-    spill = metrics.get("lmem_spill_bytes", metrics.get("smsp__sass_lmem_bytes_per_thread.sum"))
-    occupancy = metrics.get("achieved_occupancy")
-    occupancy_pct = metrics.get("sm__warps_active.avg.pct_of_peak_sustained_active")
-    if occupancy is None and occupancy_pct is not None:
-        occupancy = round(occupancy_pct / 100.0, 4)
-    return {
-        "kernel_names": sorted(kernels),
-        "register_spill_detected": None if spill is None else spill > 0.0,
-        "counters": {
-            **metrics,
-            "lmem_spill_bytes": spill,
-            "achieved_occupancy": occupancy,
-            "registers_per_thread": metrics.get("launch__registers_per_thread"),
-        },
-    }
+    return parse_ncu_csv_rich(csv_text)
 
 
 class RealSingleGpuBackend(LocalSubprocessBackend):

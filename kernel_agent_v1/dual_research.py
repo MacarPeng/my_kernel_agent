@@ -71,7 +71,10 @@ class DualResearch:
             obs_metrics = delivery.payload.get("observations")
             matcher = getattr(getattr(wiki, "hardware_plugin", None), "match_diagnostic_rules", None)
             if isinstance(obs_metrics, dict) and callable(matcher):
-                matched_rules = matcher(obs_metrics)
+                flat_metrics: dict[str, Any] = dict(obs_metrics)
+                if isinstance(obs_metrics.get("counters"), dict):
+                    flat_metrics.update(obs_metrics["counters"])
+                matched_rules = matcher(flat_metrics)
             payload = {
                 "wiki_lookup": lookup.to_dict(),
                 "measurement": measurement,
