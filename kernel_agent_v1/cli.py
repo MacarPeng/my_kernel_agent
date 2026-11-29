@@ -536,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         "--dual-researcher", action="store_true",
         help="Run a parallel Diagnosis Researcher alongside Design (requires --deepseek-live).",
     )
-    run_p.add_argument("--deepseek-model", type=str, default="deepseek-chat")
+    run_p.add_argument("--deepseek-model", type=str, default="deepseek-flash")
 
     lp_p = sub.add_parser("list-packs", help="List built-in HardwarePacks and TaskPacks")
     lp_p.add_argument("--json", action="store_true", dest="as_json")

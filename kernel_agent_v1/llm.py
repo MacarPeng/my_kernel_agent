@@ -35,7 +35,7 @@ class LLMNotConfiguredError(RuntimeError):
 class DeepSeekConfig:
     """Configuration for DeepSeek OpenAI-compatible API."""
 
-    model: str = "deepseek-chat"  # e.g. "deepseek-chat" or "deepseek-reasoner"
+    model: str = "deepseek-flash"  # e.g. "deepseek-flash", "deepseek-chat", or "deepseek-reasoner"
     base_url: str = "https://api.deepseek.com"
     api_key_env: str = "DEEPSEEK_API_KEY"
     temperature: float = 0.2
@@ -222,7 +222,7 @@ class ScriptedDeepSeekClient(LLMClient):
     def __init__(
         self,
         handler: Callable[[list[LLMMessage]], dict[str, Any] | str],
-        model: str = "deepseek-chat",
+        model: str = "deepseek-flash",
         latency_s: float = 0.0,
     ) -> None:
         self.handler = handler

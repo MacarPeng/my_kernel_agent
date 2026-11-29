@@ -1,7 +1,7 @@
 # Colab L4 同机对比实验操作手册：KernelLab vs Alibaba AKA
 
 > **共同赛道**：`atrex-bench` 官方生产算子 `chunk_gated_delta_rule_state`（25 个真实 vLLM/SGLang shape，`class Model(nn.Module)` 统一 ABI）  
-> **控制变量**：同一张 Colab NVIDIA L4 · 同一底座模型 `deepseek-chat` · 同一 DSL 约束 `Triton` · 串行独占 GPU · 相同墙钟/预算上限 · 同一份冷 L2 独立 ABBA 终测脚本
+> **控制变量**：同一张 Colab NVIDIA L4 · 同一底座模型 `deepseek-flash` · 同一 DSL 约束 `Triton` · 串行独占 GPU · 相同墙钟/预算上限 · 同一份冷 L2 独立 ABBA 终测脚本
 
 ---
 
@@ -60,7 +60,7 @@ sed -i 's/^#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
 service ssh start
 ssh -o BatchMode=yes localhost "echo SSH_LOOPBACK_OK"
 
-# 5. 为 AKA 安装 Claude Code CLI（用于对齐同一个 deepseek-chat 底座模型）
+# 5. 为 AKA 安装 Claude Code CLI（用于对齐同一个 deepseek-flash 底座模型）
 which claude >/dev/null || npm install -g @anthropic-ai/claude-code
 ```
 
@@ -68,7 +68,7 @@ which claude >/dev/null || npm install -g @anthropic-ai/claude-code
 
 ## Cell 2：运行对照组 — Alibaba AKA（串行独占 GPU）
 
-> 若 `claude` 提示不能以 `root` 跑跳过权限模式，可先建一个普通用户 `useradd -m akauser` 切过去运行，或改用 `--agent-cli dsh`（配 `ATREX_DSH_SESSION_SETTINGS='{"provider":"deepseek-official","model":"deepseek-chat"}'`）。
+> 若 `claude` 提示不能以 `root` 跑跳过权限模式，可先建一个普通用户 `useradd -m akauser` 切过去运行，或改用 `--agent-cli dsh`（配 `ATREX_DSH_SESSION_SETTINGS='{"provider":"deepseek-official","model":"deepseek-flash"}'`）。
 
 ```bash
 %%bash
@@ -78,17 +78,17 @@ export ATREX_SANDBOX_SSH=localhost
 export ATREX_SANDBOX_SSH_GPU=0
 export ATREX_BENCH_RUNTIME_ROOT=/content/src/atrex-bench
 
-# 将 Claude Code 路由到与 KernelLab 完全相同的 DeepSeek API & deepseek-chat 模型
+# 将 Claude Code 路由到与 KernelLab 完全相同的 DeepSeek API & deepseek-flash 模型
 export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
 export ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY"
-export ANTHROPIC_MODEL="deepseek-chat"
+export ANTHROPIC_MODEL="deepseek-flash"
 
 timeout 3600 aka optimize \
   --repo-root /content/src/atrex-kernel-agent \
   --problem /content/src/atrex-bench/data/chunk_gated_delta_rule_state \
   --platform L4 --hardware NVIDIA-L4 \
   --optimization-mode ultra --framework Triton \
-  --agent-cli claude --agent-model deepseek-chat \
+  --agent-cli claude --agent-model deepseek-flash \
   --workspace-base /content/runs/aka-gdn-state \
   --max-iters 20 \
   2>&1 | tee /content/runs/aka_console.log
@@ -114,7 +114,7 @@ python3 -m kernel_agent_v1.cli run \
   --max-versions 60 \
   --deepseek-live \
   --dual-researcher \
-  --deepseek-model deepseek-chat \
+  --deepseek-model deepseek-flash \
   --audit-llm \
   2>&1 | tee /content/runs/kernellab_console.log
 ```
