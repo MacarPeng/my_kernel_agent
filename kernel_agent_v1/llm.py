@@ -391,7 +391,9 @@ class DeepSeekResearcherAdapter:
                 sys_prompt += (
                     " Leader Researcher has explicitly lifted the single-change constraint for this step. "
                     "Implement ALL listed coupled_changes in leader_strategic_directive atomically and "
-                    "coherently on top of parent_files. Return an implement_kernel instruction."
+                    "coherently on top of parent_files. Use runtime shape/token/head dispatch when tuning "
+                    "regime-specific launch parameters so already-fast regimes do not regress. "
+                    "Return an implement_kernel instruction."
                 )
             elif act == "cross_parent_synthesis":
                 sys_prompt += (
@@ -404,7 +406,8 @@ class DeepSeekResearcherAdapter:
                 sys_prompt += (
                     f" Leader Researcher directed focus_regime on '{strategic_directive.get('target_regime')}': "
                     "prioritize eliminating the lagging regime's bottleneck using the supplied parent_files "
-                    "and regime_context while preserving performance in other regimes. "
+                    "and regime_context. Preserve already-winning regimes via conditional runtime shape/token/head "
+                    "dispatch (do NOT globally degrade num_stages/tiling for other regimes). "
                     "Return an implement_kernel instruction."
                 )
             else:

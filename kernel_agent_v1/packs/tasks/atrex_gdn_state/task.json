@@ -112,10 +112,19 @@
   },
   "regimes": [
     {
-      "regime_id": "low_hv_long_t",
-      "description": "Low value-head count (Hv <= 10) including long-sequence 8K-24K prefills; sensitive to SM grid occupancy and BV=16/32 tiling.",
+      "regime_id": "low_hv_ultra_long_t",
+      "description": "Low head count (Hv <= 10) with ultra-long sequence prefills (T >= 8192, e.g. 8K-24K tokens); sensitive to num_stages>=2 pipelining and BV=16 SM occupancy.",
       "conditions": [
-        {"field": "input_kwargs.num_v_heads", "op": "<=", "value": 10}
+        {"field": "input_kwargs.num_v_heads", "op": "<=", "value": 10},
+        {"field": "input_kwargs.token_count", "op": ">=", "value": 8192}
+      ]
+    },
+    {
+      "regime_id": "low_hv_short_t",
+      "description": "Low value-head count (Hv <= 10) with short/medium sequences (T < 8192); sensitive to SM grid occupancy and launch overhead.",
+      "conditions": [
+        {"field": "input_kwargs.num_v_heads", "op": "<=", "value": 10},
+        {"field": "input_kwargs.token_count", "op": "<", "value": 8192}
       ]
     },
     {
@@ -128,7 +137,7 @@
     },
     {
       "regime_id": "high_hv_mid_state",
-      "description": "High head count (Hv > 10) with medium state pools (state_count <= 512); SMs saturated, sensitive to BV=64/warps, w/k reuse, and state copy.",
+      "description": "High head count (Hv > 10) with medium state pools (state_count <= 512); SMs saturated, sensitive to BV=32/64, warps, w/k reuse, and state copy.",
       "conditions": [
         {"field": "input_kwargs.num_v_heads", "op": ">", "value": 10},
         {"field": "input_kwargs.state_count", "op": "<=", "value": 512}

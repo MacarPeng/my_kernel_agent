@@ -34,13 +34,17 @@ from kernel_agent_v1.runtime import KernelLabRuntime
 class TestRegimeClassifierAndArchive(unittest.TestCase):
     def test_explicit_atrex_taskpack_regimes_cover_all_25_shapes(self) -> None:
         pack = resolve_task_pack("atrex-gdn-state")
-        self.assertEqual(len(pack.spec.regimes), 3)
+        self.assertEqual(len(pack.spec.regimes), 4)
         workloads = pack.load_workloads()
         clf = RegimeClassifier(workloads=workloads, rules=pack.spec.regimes)
         rmap = clf.regimes_map()
-        self.assertEqual(set(rmap.keys()), {"low_hv_long_t", "high_hv_mid_state", "high_hv_huge_state"})
+        self.assertEqual(
+            set(rmap.keys()),
+            {"low_hv_ultra_long_t", "low_hv_short_t", "high_hv_mid_state", "high_hv_huge_state"},
+        )
         self.assertEqual(sum(len(v) for v in rmap.values()), 25)
-        self.assertEqual(len(rmap["low_hv_long_t"]), 11)
+        self.assertEqual(len(rmap["low_hv_ultra_long_t"]), 3)
+        self.assertEqual(len(rmap["low_hv_short_t"]), 8)
         self.assertEqual(len(rmap["high_hv_huge_state"]), 2)
         self.assertEqual(len(rmap["high_hv_mid_state"]), 12)
 
@@ -66,7 +70,12 @@ class TestRegimeClassifierAndArchive(unittest.TestCase):
             out = []
             for row in pack.load_workloads():
                 reg = clf.classify(row["uuid"])
-                sp = {"low_hv_long_t": low_sp, "high_hv_mid_state": mid_sp, "high_hv_huge_state": huge_sp}[reg]
+                sp = {
+                    "low_hv_ultra_long_t": low_sp,
+                    "low_hv_short_t": low_sp,
+                    "high_hv_mid_state": mid_sp,
+                    "high_hv_huge_state": huge_sp,
+                }[reg]
                 base = 100.0
                 out.append({"uuid": row["uuid"], "correct": True, "baseline_ms": base, "candidate_ms": base / sp})
             return out
@@ -85,7 +94,7 @@ class TestRegimeClassifierAndArchive(unittest.TestCase):
         )
         self.assertIn("high_hv_mid_state", improved)
         self.assertIn("high_hv_huge_state", improved)
-        self.assertEqual(archive.specialists["low_hv_long_t"].best_version_id, "V2")
+        self.assertEqual(archive.specialists["low_hv_ultra_long_t"].best_version_id, "V2")
         self.assertEqual(archive.specialists["high_hv_mid_state"].best_version_id, "V3")
 
         opp = archive.oracle_synthesis_opportunity("V2")
@@ -497,6 +506,60 @@ class TestLeaderResearcherIntegration(unittest.TestCase):
             self.assertEqual(calls[1]["parent"], "V4")
             self.assertEqual(calls[1]["directive"]["step_index"], 2)
             self.assertTrue(calls[1]["directive"]["is_final_step"])
+
+    def test_consecutive_atomic_bundle_disallowed_and_escalates_to_trajectory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt, pack = self._setup_runtime_with_closed_versions(tmpdir)
+            call_num = [0]
+
+            def handler(messages):
+                call_num[0] += 1
+                if call_num[0] == 1:
+                    # Review 1: authorize_atomic_bundle (allowed first time)
+                    return {
+                        "action": "authorize_atomic_bundle",
+                        "rationale": "Try 1-shot bundle first",
+                        "direction_id": "route-high",
+                        "primary_parent_version_id": "V2",
+                        "coupled_changes": ["A: tile", "B: warps"],
+                    }
+                if call_num[0] == 2:
+                    # Review 2 attempt 1: LLM lazily repeats authorize_atomic_bundle -> MUST be rejected!
+                    return {
+                        "action": "authorize_atomic_bundle",
+                        "rationale": "Repeat bundle lazily",
+                        "direction_id": "route-high",
+                        "primary_parent_version_id": "V2",
+                        "coupled_changes": ["A2", "B2"],
+                    }
+                # Review 2 attempt 2 (after rejection feedback): escalates to staged_trajectory!
+                self.assertIn("previous_rejection", messages[-1].content)
+                return {
+                    "action": "start_staged_trajectory",
+                    "trajectory_title": "Escalated 2-step trajectory",
+                    "rationale": "Escalate after bundle failed to promote",
+                    "direction_id": "route-high",
+                    "primary_parent_version_id": "V2",
+                    "steps": [
+                        {"goal": "Step A: structural enabler", "mechanism": "enabler"},
+                        {"goal": "Step B: payoff transform", "mechanism": "payoff"},
+                    ],
+                }
+
+            llm = ScriptedDeepSeekClient(handler)
+            ldr = LeaderResearcher(llm, task_pack=pack)
+            r1 = asyncio.run(ldr.review(rt, "periodic_interval_3_versions"))
+            self.assertIsNotNone(r1)
+            assert r1 is not None
+            self.assertEqual(r1["action"], "authorize_atomic_bundle")
+
+            # No promotion occurred -> next review must disallow authorize_atomic_bundle and retry into trajectory
+            r2 = asyncio.run(ldr.review(rt, "global_stagnation_3_versions"))
+            self.assertIsNotNone(r2)
+            assert r2 is not None
+            self.assertEqual(r2["action"], "start_staged_trajectory")
+            self.assertIsNotNone(ldr.trajectories.active)
+            self.assertEqual(call_num[0], 3)
 
     def test_invalid_leader_proposal_safely_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

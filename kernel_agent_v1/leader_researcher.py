@@ -226,7 +226,7 @@ class VersionLineageEntry:
 class RegimeParetoArchive:
     """Maintains per-regime specialists, latency shares, and oracle synthesis potential."""
 
-    def __init__(self, classifier: RegimeClassifier, *, oracle_gain_threshold: float = 0.02) -> None:
+    def __init__(self, classifier: RegimeClassifier, *, oracle_gain_threshold: float = 0.005) -> None:
         self.classifier = classifier
         self.oracle_gain_threshold = oracle_gain_threshold
         self.specialists: dict[str, RegimeSpecialist] = {}
@@ -661,7 +661,7 @@ class LeaderResearcher:
         review_interval: int = 3,
         cooldown_versions: int = 2,
         stagnation_trigger: int = 3,
-        oracle_gain_threshold: float = 0.02,
+        oracle_gain_threshold: float = 0.005,
     ) -> None:
         self.llm = llm
         self.task_pack = task_pack
@@ -687,6 +687,8 @@ class LeaderResearcher:
         self._last_best_version_id: str | None = None
         self._pending_pareto_breakthrough = False
         self._last_trajectory_event: str = "none"
+        self._last_applied_action: str | None = None
+        self._last_action_promoted: bool = True
 
     def on_version_closed(
         self,
@@ -716,6 +718,7 @@ class LeaderResearcher:
         if incumbent_version_id and incumbent_version_id != self._last_best_version_id:
             self._last_best_version_id = incumbent_version_id
             self._versions_since_promotion = 0
+            self._last_action_promoted = True
         elif version_id != "V1":
             self._versions_since_promotion += 1
 
@@ -796,6 +799,22 @@ class LeaderResearcher:
             })
         return digest
 
+    def _policy_constraints(self, incumbent_version_id: str | None) -> tuple[list[str], str | None]:
+        """Compute hard disallowed actions and recommended escalation for the upcoming review."""
+        disallowed: list[str] = []
+        recommended: str | None = None
+
+        # Prevent repeating authorize_atomic_bundle when the previous bundle did not promote
+        if self._last_applied_action == "authorize_atomic_bundle" and not self._last_action_promoted:
+            disallowed.append("authorize_atomic_bundle")
+
+        opp = self.archive.oracle_synthesis_opportunity(incumbent_version_id)
+        if opp and opp.get("actionable"):
+            recommended = "cross_parent_synthesis"
+        elif "authorize_atomic_bundle" in disallowed or self._versions_since_promotion >= self.stagnation_trigger:
+            recommended = "start_staged_trajectory"
+        return disallowed, recommended
+
     def build_strategic_context(
         self, rt: KernelLabRuntime, trigger_reason: str
     ) -> dict[str, Any]:
@@ -804,6 +823,7 @@ class LeaderResearcher:
         inc_ver = controller.global_best_version_id
         now_s = rt.clock.now()
         budgets = rt.config.budgets
+        disallowed_actions, recommended_escalation = self._policy_constraints(inc_ver)
 
         routes_summary = {
             key: {
@@ -823,6 +843,12 @@ class LeaderResearcher:
         ]
         ctx: dict[str, Any] = {
             "trigger_reason": trigger_reason,
+            "policy_constraints": {
+                "disallowed_actions": disallowed_actions,
+                "recommended_escalation": recommended_escalation,
+                "last_applied_action": self._last_applied_action,
+                "last_action_promoted": self._last_action_promoted,
+            },
             "run_budget_status": {
                 "wall_elapsed_s": round(now_s, 1),
                 "wall_budget_s": budgets.total_wall_budget_s,
@@ -890,6 +916,13 @@ class LeaderResearcher:
             "5. 'reprioritize_or_pivot': Re-weight or pause low-yield routes (route_priorities dict, "
             "pause_routes list) or open a brand-new direction (new_route: {hypothesis, mechanism}).\n\n"
             "STRICT RULES:\n"
+            "- Respect policy_constraints.disallowed_actions (NEVER choose a disallowed action).\n"
+            "- When policy_constraints.recommended_escalation is 'cross_parent_synthesis' and distinct "
+            "specialists exist, strongly prefer cross_parent_synthesis to fuse their strengths via runtime dispatch.\n"
+            "- When policy_constraints.recommended_escalation is 'start_staged_trajectory', prefer a genuine "
+            "2-3 step non-greedy staged_trajectory (A -> A+B -> A+B+C) rather than another 1-shot tweak.\n"
+            "- When targeting a lagging regime, instruct runtime shape/token/head dispatch so already-winning "
+            "regimes are preserved without collateral regression.\n"
             "- Only reference version IDs present in valid_parent_version_ids.\n"
             "- Only reference existing subroute direction_ids (unless using reprioritize_or_pivot with new_route).\n"
             "- Do NOT repeat a recently failed/aborted trajectory verbatim.\n"
@@ -904,26 +937,56 @@ class LeaderResearcher:
         self._last_review_closed_count = self._closed_count
         self._pending_pareto_breakthrough = False
         self._last_trajectory_event = "none"
+        disallowed = set(context["policy_constraints"]["disallowed_actions"])
 
-        try:
-            with rt.timeline.measure("Leader", f"Strategic review ({trigger_reason})"):
-                parsed, usage = await _complete_json(
-                    self.llm,
-                    [
-                        LLMMessage("system", sys_prompt),
-                        LLMMessage("user", json.dumps(context, ensure_ascii=False)),
-                    ],
-                )
-        except LLMResponseFormatError as exc:
-            rt.controller.ledger.model_cost_used += exc.usage.cost_usd
-            print(f"[leader-error] review={review_id} error={exc}", file=sys.stderr)
-            return None
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            print(f"[leader-error] review={review_id} error={exc}", file=sys.stderr)
-            return None
+        parsed: dict[str, Any] = {}
+        applied: dict[str, Any] | None = None
+        messages = [
+            LLMMessage("system", sys_prompt),
+            LLMMessage("user", json.dumps(context, ensure_ascii=False)),
+        ]
+        for attempt in range(2):
+            try:
+                with rt.timeline.measure("Leader", f"Strategic review ({trigger_reason})"):
+                    parsed, usage = await _complete_json(self.llm, messages)
+            except LLMResponseFormatError as exc:
+                rt.controller.ledger.model_cost_used += exc.usage.cost_usd
+                print(f"[leader-error] review={review_id} error={exc}", file=sys.stderr)
+                return None
+            except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+                print(f"[leader-error] review={review_id} error={exc}", file=sys.stderr)
+                return None
 
-        rt.controller.ledger.model_cost_used += usage.cost_usd
-        applied = self._validate_and_apply(rt, review_id, trigger_reason, parsed)
+            rt.controller.ledger.model_cost_used += usage.cost_usd
+            req_action = str(parsed.get("action") or "").strip()
+            if req_action in disallowed:
+                if attempt == 0:
+                    messages = [
+                        messages[0],
+                        LLMMessage(
+                            "user",
+                            json.dumps(
+                                {
+                                    **context,
+                                    "previous_rejection": (
+                                        f"Action '{req_action}' is disallowed by policy_constraints "
+                                        "(previous atomic bundle did not promote). Escalate to "
+                                        "start_staged_trajectory (2-3 steps), cross_parent_synthesis, "
+                                        "focus_regime, or reprioritize_or_pivot."
+                                    ),
+                                },
+                                ensure_ascii=False,
+                            ),
+                        ),
+                    ]
+                    continue
+                applied = None
+                break
+            applied = self._validate_and_apply(rt, review_id, trigger_reason, parsed, disallowed=disallowed)
+            break
+        if applied is not None:
+            self._last_applied_action = str(applied.get("action") or "")
+            self._last_action_promoted = False
         record = {
             "review_id": review_id,
             "timestamp": rt.clock.now_iso(),
@@ -973,9 +1036,11 @@ class LeaderResearcher:
         review_id: str,
         trigger_reason: str,
         parsed: dict[str, Any],
+        *,
+        disallowed: set[str] | None = None,
     ) -> dict[str, Any] | None:
         action = str(parsed.get("action") or "").strip()
-        if action not in VALID_LEADER_ACTIONS:
+        if action not in VALID_LEADER_ACTIONS or (disallowed and action in disallowed):
             return None
 
         controller = rt.controller
