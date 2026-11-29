@@ -28,7 +28,8 @@ import torch
 from kernel_agent_v1.atrex_gpu_runner import (
     _build_reference_model_cls,
     _check_outputs,
-    _clone_inputs,
+    _fingerprint_initial_state,
+    _initial_state_unchanged,
     _load_python_module,
     _load_task_assets,
     _make_deterministic_atrex_inputs,
@@ -81,12 +82,33 @@ def main(argv: list[str] | None = None) -> int:
         m_b = cls_b(**init_kwargs)
 
         with torch.no_grad():
-            ref_out = ref_m(**_clone_inputs(inp))
-            out_a = m_a(**_clone_inputs(inp))
-            out_b = m_b(**_clone_inputs(inp))
+            ref_out = ref_m(**inp)
+            fp_a = _fingerprint_initial_state(inp["initial_state"], inp["initial_state_indices"], torch)
+            out_a = m_a(**inp)
+        if not _initial_state_unchanged(inp["initial_state"], inp["initial_state_indices"], fp_a, torch):
+            ok_a, msg_a = False, "Candidate A mutated initial_state in place"
+            del out_a, inp
+            torch.cuda.empty_cache()
+            inp = _make_deterministic_atrex_inputs(row, torch, device)
+        else:
+            ok_a, msg_a = _check_outputs(out_a, ref_out, torch)
+            del out_a
+        del fp_a
+        torch.cuda.empty_cache()
 
-        ok_a, msg_a = _check_outputs(out_a, ref_out, torch)
-        ok_b, msg_b = _check_outputs(out_b, ref_out, torch)
+        with torch.no_grad():
+            fp_b = _fingerprint_initial_state(inp["initial_state"], inp["initial_state_indices"], torch)
+            out_b = m_b(**inp)
+        if not _initial_state_unchanged(inp["initial_state"], inp["initial_state_indices"], fp_b, torch):
+            ok_b, msg_b = False, "Candidate B mutated initial_state in place"
+            del out_b, ref_out, inp
+            torch.cuda.empty_cache()
+            inp = _make_deterministic_atrex_inputs(row, torch, device)
+        else:
+            ok_b, msg_b = _check_outputs(out_b, ref_out, torch)
+            del out_b, ref_out
+        del fp_b
+        torch.cuda.empty_cache()
         a_pass += int(ok_a)
         b_pass += int(ok_b)
 
@@ -95,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         b1 = _time_cuda_model(m_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
         b2 = _time_cuda_model(m_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
         a2 = _time_cuda_model(m_a, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+        del inp
+        torch.cuda.empty_cache()
         a_ms = 0.5 * (a1 + a2)
         b_ms = 0.5 * (b1 + b2)
         b_vs_a = a_ms / max(b_ms, 1e-9)

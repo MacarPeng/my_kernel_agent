@@ -39,7 +39,7 @@ class DeepSeekConfig:
     base_url: str = "https://api.deepseek.com"
     api_key_env: str = "DEEPSEEK_API_KEY"
     temperature: float = 0.2
-    max_tokens: int = 4096
+    max_tokens: int = 32768
     timeout_s: float = 600.0
     live_enabled: bool = False  # Intentionally False until user chooses to wire live API
     input_cost_per_1m: float = 0.27
@@ -176,11 +176,14 @@ class DeepSeekClient(LLMClient):
             )
 
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        effective_max_tokens = self.config.max_tokens
+        if self.config.model == "deepseek-chat":
+            effective_max_tokens = min(effective_max_tokens, 8192)
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [{"role": m.role, "content": m.content} for m in messages],
             "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
+            "max_tokens": effective_max_tokens,
         }
         if json_mode and self.config.model != "deepseek-reasoner":
             payload["response_format"] = {"type": "json_object"}

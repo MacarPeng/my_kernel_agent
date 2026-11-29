@@ -111,7 +111,8 @@ def _time_cuda_model(
 ) -> float:
     with torch_mod.no_grad():
         for _ in range(warmup):
-            model(**inp)
+            _out = model(**inp)
+            del _out
         torch_mod.cuda.synchronize()
         start = torch_mod.cuda.Event(enable_timing=True)
         end = torch_mod.cuda.Event(enable_timing=True)
@@ -120,35 +121,66 @@ def _time_cuda_model(
             if flush_buf is not None:
                 flush_buf.zero_()
             start.record()
-            model(**inp)
+            _out = model(**inp)
             end.record()
             torch_mod.cuda.synchronize()
+            del _out
             times.append(float(start.elapsed_time(end)))
     times.sort()
     return times[len(times) // 2]
+
+
+def _fingerprint_initial_state(state_tensor, indices_tensor, torch_mod) -> tuple[float, float, Any]:
+    """Low-VRAM fingerprint to catch in-place mutation of initial_state without cloning multi-GB pools."""
+    with torch_mod.no_grad():
+        s1 = float(state_tensor.sum(dtype=torch_mod.float64).item())
+        s2 = float(state_tensor.abs().sum(dtype=torch_mod.float64).item())
+        indexed = state_tensor[indices_tensor.long()].clone()
+    return s1, s2, indexed
+
+
+def _initial_state_unchanged(state_tensor, indices_tensor, fp: tuple[float, float, Any], torch_mod) -> bool:
+    s1, s2, indexed = fp
+    with torch_mod.no_grad():
+        if not bool(torch_mod.equal(state_tensor[indices_tensor.long()], indexed)):
+            return False
+        cur_s1 = float(state_tensor.sum(dtype=torch_mod.float64).item())
+        cur_s2 = float(state_tensor.abs().sum(dtype=torch_mod.float64).item())
+    return abs(cur_s1 - s1) <= 1e-6 * max(1.0, abs(s1)) and abs(cur_s2 - s2) <= 1e-6 * max(1.0, abs(s2))
 
 
 def _check_outputs(cand_out: Any, ref_out: dict[str, Any], torch_mod) -> tuple[bool, str]:
     if not isinstance(cand_out, dict):
         return False, f"Expected dict output with keys {sorted(ref_out)}, got {type(cand_out).__name__}"
     expected_keys = ("h", "v_new", "final_state")
-    for key in expected_keys:
-        if key not in cand_out:
-            return False, f"Missing output key '{key}' in returned dict"
-        ct = cand_out[key]
-        rt = ref_out[key]
-        if not isinstance(ct, torch_mod.Tensor):
-            return False, f"Output '{key}' is not a torch.Tensor ({type(ct).__name__})"
-        if tuple(ct.shape) != tuple(rt.shape):
-            return False, f"Output '{key}' shape {tuple(ct.shape)} != expected {tuple(rt.shape)}"
-        if ct.dtype != rt.dtype:
-            return False, f"Output '{key}' dtype {ct.dtype} != expected {rt.dtype}"
-        if not bool(torch_mod.isfinite(ct.float()).all()):
-            return False, f"Output '{key}' contains NaN or Inf"
-        tol = 1e-2 if rt.dtype == torch_mod.float32 else 2e-2
-        if not bool(torch_mod.allclose(ct.float(), rt.float(), atol=tol, rtol=tol)):
-            diff = float((ct.float() - rt.float()).abs().max().item())
-            return False, f"Output '{key}' numerical mismatch (max_abs_diff={diff:.4e}, tol={tol})"
+    chunk_elems = 16 * 1024 * 1024  # <= 128 MB peak temp per slice in FP32
+    with torch_mod.no_grad():
+        for key in expected_keys:
+            if key not in cand_out:
+                return False, f"Missing output key '{key}' in returned dict"
+            ct = cand_out[key]
+            rt = ref_out[key]
+            if not isinstance(ct, torch_mod.Tensor):
+                return False, f"Output '{key}' is not a torch.Tensor ({type(ct).__name__})"
+            if tuple(ct.shape) != tuple(rt.shape):
+                return False, f"Output '{key}' shape {tuple(ct.shape)} != expected {tuple(rt.shape)}"
+            if ct.dtype != rt.dtype:
+                return False, f"Output '{key}' dtype {ct.dtype} != expected {rt.dtype}"
+            tol = 1e-2 if rt.dtype == torch_mod.float32 else 2e-2
+            ct_flat = ct.reshape(-1)
+            rt_flat = rt.reshape(-1)
+            total = int(ct_flat.numel())
+            for start in range(0, total, chunk_elems):
+                end = min(start + chunk_elems, total)
+                cs = ct_flat[start:end]
+                rs = rt_flat[start:end]
+                cs_f = cs if cs.dtype == torch_mod.float32 else cs.float()
+                if not bool(torch_mod.isfinite(cs_f).all()):
+                    return False, f"Output '{key}' contains NaN or Inf"
+                rs_f = rs if rs.dtype == torch_mod.float32 else rs.float()
+                if not bool(torch_mod.allclose(cs_f, rs_f, atol=tol, rtol=tol)):
+                    diff = float((cs_f - rs_f).abs().max().item())
+                    return False, f"Output '{key}' numerical mismatch (max_abs_diff={diff:.4e}, tol={tol})"
     return True, "ok"
 
 
@@ -204,29 +236,36 @@ def _run_benchmark_block(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
         inp = _make_deterministic_atrex_inputs(row, torch_mod, device)
         ref_model = ref_cls(**init_kwargs)
         with torch_mod.no_grad():
-            ref_out = ref_model(**_clone_inputs(inp))
-            base_ms = (
-                _time_cuda_model(ref_model, inp, torch_mod, warmup=1, iters=3, flush_buf=flush_buf)
-                if cuda_ok
-                else 1.0
-            )
+            ref_out = ref_model(**inp)
 
         try:
             cand_model = cand_cls(**init_kwargs)
-            cand_in = _clone_inputs(inp)
-            initial_state_snapshot = cand_in["initial_state"].clone()
+            state_fp = _fingerprint_initial_state(
+                inp["initial_state"], inp["initial_state_indices"], torch_mod
+            )
             with torch_mod.no_grad():
-                cand_out = cand_model(**cand_in)
-            if not bool(torch_mod.equal(cand_in["initial_state"], initial_state_snapshot)):
+                cand_out = cand_model(**inp)
+            if not _initial_state_unchanged(
+                inp["initial_state"], inp["initial_state_indices"], state_fp, torch_mod
+            ):
                 return _candidate_failure(
                     "numerical_failed",
                     "in_place_mutation",
                     "Candidate mutated initial_state in place; clone before writing final_state.",
                     uid,
                 )
+            del state_fp
             ok, msg = _check_outputs(cand_out, ref_out, torch_mod)
+            del cand_out, ref_out
+            if cuda_ok:
+                torch_mod.cuda.empty_cache()
             if not ok:
                 return _candidate_failure("numerical_failed", "correctness", msg, uid)
+            base_ms = (
+                _time_cuda_model(ref_model, inp, torch_mod, warmup=1, iters=3, flush_buf=flush_buf)
+                if cuda_ok
+                else 1.0
+            )
             cand_ms = (
                 _time_cuda_model(cand_model, inp, torch_mod, warmup=2, iters=5, flush_buf=flush_buf)
                 if cuda_ok
@@ -242,6 +281,10 @@ def _run_benchmark_block(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
                 traceback.format_exc(),
                 uid,
             )
+        finally:
+            del inp
+            if cuda_ok:
+                torch_mod.cuda.empty_cache()
 
         cases.append(
             {
@@ -318,9 +361,12 @@ def _run_abba_retest(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
         cand_model = cand_cls(**init_kwargs)
         inc_model = inc_cls(**init_kwargs)
         with torch_mod.no_grad():
-            ref_out = ref_model(**_clone_inputs(inp))
-            cand_out = cand_model(**_clone_inputs(inp))
+            ref_out = ref_model(**inp)
+            cand_out = cand_model(**inp)
         ok, _ = _check_outputs(cand_out, ref_out, torch_mod)
+        del cand_out, ref_out
+        if cuda_ok:
+            torch_mod.cuda.empty_cache()
         if cuda_ok:
             a1 = _time_cuda_model(inc_model, inp, torch_mod, warmup=2, iters=5, flush_buf=flush_buf)
             b1 = _time_cuda_model(cand_model, inp, torch_mod, warmup=2, iters=5, flush_buf=flush_buf)
@@ -328,6 +374,9 @@ def _run_abba_retest(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
             a2 = _time_cuda_model(inc_model, inp, torch_mod, warmup=2, iters=5, flush_buf=flush_buf)
         else:
             a1 = b1 = b2 = a2 = 1.0
+        del inp
+        if cuda_ok:
+            torch_mod.cuda.empty_cache()
         paired_cases.append(
             {
                 "uuid": row["uuid"],
@@ -369,14 +418,20 @@ def _run_final_eval(inputs: dict[str, Any], torch_mod) -> dict[str, Any]:
         ref_model = ref_cls(**init_kwargs)
         cand_model = cand_cls(**init_kwargs)
         with torch_mod.no_grad():
-            ref_out = ref_model(**_clone_inputs(inp))
-            cand_out = cand_model(**_clone_inputs(inp))
+            ref_out = ref_model(**inp)
+            cand_out = cand_model(**inp)
         ok, _ = _check_outputs(cand_out, ref_out, torch_mod)
+        del cand_out, ref_out
+        if cuda_ok:
+            torch_mod.cuda.empty_cache()
         if cuda_ok:
             base_ms = _time_cuda_model(ref_model, inp, torch_mod, warmup=3, iters=10, flush_buf=flush_buf)
             cand_ms = _time_cuda_model(cand_model, inp, torch_mod, warmup=3, iters=10, flush_buf=flush_buf)
         else:
             base_ms = cand_ms = 1.0
+        del inp
+        if cuda_ok:
+            torch_mod.cuda.empty_cache()
         ratios.append(base_ms / max(cand_ms, 1e-9))
         cases.append(
             {
