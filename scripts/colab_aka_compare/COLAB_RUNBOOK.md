@@ -43,21 +43,23 @@ pip install -q -e /content/src/atrex-bench
 # 2. 若 Cell 0 显示 BWRAP_BLOCKED，对 AKA 打 15 行去 bwrap 补丁（不动任何优化/评测算法）
 python3 /content/src/my_kernel_agent/scripts/colab_aka_compare/patch_aka_colab.py /content/src/atrex-kernel-agent
 
-# 3. 构建并安装 AKA wheels
+# 3. 构建并安装 AKA wheels（--no-deps 避免 --no-index 找不到 PyPI 依赖 packaging）
 cd /content/src/atrex-kernel-agent
-pip install -q build
+pip install -q build packaging
 python3 tools/build_distributions.py --output /tmp/aka-wheels atrex-aka-framework atrex-aka-light
-pip install -q --force-reinstall --no-index --find-links /tmp/aka-wheels atrex-aka-light
+pip install -q --force-reinstall --no-deps /tmp/aka-wheels/*.whl
+aka optimize --help >/dev/null && echo "AKA_INSTALL_OK"
 
-# 4. 配置 Colab 本机免密 ssh localhost（供 AKA OpenSSH backend 使用）
+# 4. 配置 Colab 本机免密 ssh localhost（必须先启动 sshd，再执行 ssh-keyscan）
 mkdir -p /var/run/sshd /root/.ssh
 chmod 700 /root/.ssh
 [ -f /root/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519
-cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys
+grep -qxF "$(cat /root/.ssh/id_ed25519.pub)" /root/.ssh/authorized_keys 2>/dev/null || cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
-ssh-keyscan -H localhost >> /root/.ssh/known_hosts 2>/dev/null
 sed -i 's/^#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
 service ssh start
+sleep 1
+ssh-keyscan -H localhost >> /root/.ssh/known_hosts 2>/dev/null
 ssh -o BatchMode=yes localhost "echo SSH_LOOPBACK_OK"
 
 # 5. 为 AKA 安装 Claude Code CLI（用于对齐同一个 deepseek-flash 底座模型）
