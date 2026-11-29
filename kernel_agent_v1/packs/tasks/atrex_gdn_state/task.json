@@ -109,5 +109,30 @@
         "priority": 1.0
       }
     ]
-  }
+  },
+  "regimes": [
+    {
+      "regime_id": "low_hv_long_t",
+      "description": "Low value-head count (Hv <= 10) including long-sequence 8K-24K prefills; sensitive to SM grid occupancy and BV=16/32 tiling.",
+      "conditions": [
+        {"field": "input_kwargs.num_v_heads", "op": "<=", "value": 10}
+      ]
+    },
+    {
+      "regime_id": "high_hv_huge_state",
+      "description": "High head count (Hv > 10) with huge state pools (state_count > 512, up to 2.34 GB initial_state copy + ragged tails).",
+      "conditions": [
+        {"field": "input_kwargs.num_v_heads", "op": ">", "value": 10},
+        {"field": "input_kwargs.state_count", "op": ">", "value": 512}
+      ]
+    },
+    {
+      "regime_id": "high_hv_mid_state",
+      "description": "High head count (Hv > 10) with medium state pools (state_count <= 512); SMs saturated, sensitive to BV=64/warps, w/k reuse, and state copy.",
+      "conditions": [
+        {"field": "input_kwargs.num_v_heads", "op": ">", "value": 10},
+        {"field": "input_kwargs.state_count", "op": "<=", "value": 512}
+      ]
+    }
+  ]
 }

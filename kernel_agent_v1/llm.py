@@ -300,6 +300,8 @@ class DeepSeekResearcherAdapter:
         parent_files: dict[str, str] | None = None,
         dual_research: DualResearch | None = None,
         generation_feedback: str | None = None,
+        secondary_parent_files: dict[str, dict[str, str]] | None = None,
+        strategic_directive: dict[str, Any] | None = None,
     ) -> tuple[Command, dict[str, Any], LLMUsage]:
         researcher = self.leader.ensure_researcher(researcher_id)
         rid = self.leader.next_research_id()
@@ -367,11 +369,49 @@ class DeepSeekResearcherAdapter:
             sys_prompt += " Address the previous generation failure in your new plan."
         if parent_files is not None:
             user_payload["parent_files"] = parent_files
-            sys_prompt += (
-                " The Wiki route_context.hypothesis is the assigned optimization direction. "
-                "Stay within it. Propose one concrete change using the supplied parent source, "
-                "and return an implement_kernel instruction."
-            )
+            if strategic_directive is None:
+                sys_prompt += (
+                    " The Wiki route_context.hypothesis is the assigned optimization direction. "
+                    "Stay within it. Propose one concrete change using the supplied parent source, "
+                    "and return an implement_kernel instruction."
+                )
+        if secondary_parent_files is not None:
+            user_payload["secondary_parent_files"] = secondary_parent_files
+        if strategic_directive is not None:
+            user_payload["leader_strategic_directive"] = strategic_directive
+            act = str(strategic_directive.get("action") or "")
+            if act == "staged_trajectory":
+                sys_prompt += (
+                    f" Follow the Leader Researcher's staged_trajectory directive "
+                    f"(step {strategic_directive.get('step_index')}/{strategic_directive.get('total_steps')}): "
+                    "implement ONLY the current_step_goal cleanly on top of the pinned parent_files so it "
+                    "compiles and passes correctness, enabling subsequent steps. Return an implement_kernel instruction."
+                )
+            elif act == "authorize_atomic_bundle":
+                sys_prompt += (
+                    " Leader Researcher has explicitly lifted the single-change constraint for this step. "
+                    "Implement ALL listed coupled_changes in leader_strategic_directive atomically and "
+                    "coherently on top of parent_files. Return an implement_kernel instruction."
+                )
+            elif act == "cross_parent_synthesis":
+                sys_prompt += (
+                    " Leader Researcher directed cross_parent_synthesis: synthesize a single hybrid kernel "
+                    "combining the strengths of parent_files and secondary_parent_files across their winning "
+                    "regimes using clean runtime shape/SM dispatch without regressing either regime. "
+                    "Return an implement_kernel instruction."
+                )
+            elif act == "focus_regime":
+                sys_prompt += (
+                    f" Leader Researcher directed focus_regime on '{strategic_directive.get('target_regime')}': "
+                    "prioritize eliminating the lagging regime's bottleneck using the supplied parent_files "
+                    "and regime_context while preserving performance in other regimes. "
+                    "Return an implement_kernel instruction."
+                )
+            else:
+                sys_prompt += (
+                    " Follow the Leader Researcher's strategic directive using the supplied parent_files "
+                    "and return an implement_kernel instruction."
+                )
         if self.task_definition is not None:
             user_payload["task_definition"] = self.task_definition
         if repair_context is not None:
@@ -544,6 +584,8 @@ class DeepSeekCoderAdapter:
         repair_context: dict[str, Any] | None = None,
         parent_files: dict[str, str] | None = None,
         content_addressed: bool = False,
+        secondary_parent_files: dict[str, dict[str, str]] | None = None,
+        strategic_directive: dict[str, Any] | None = None,
     ) -> tuple[Event, CodePackage | None, LLMUsage]:
         entrypoint_file = (
             self.task_pack.spec.entrypoint_file if self.task_pack is not None else "kernel.py"
@@ -582,6 +624,14 @@ class DeepSeekCoderAdapter:
         if parent_files is not None:
             user_payload["parent_files"] = parent_files
             sys_prompt += " Apply the instruction to the supplied parent source."
+        if secondary_parent_files is not None:
+            user_payload["secondary_parent_files"] = secondary_parent_files
+            sys_prompt += (
+                " For cross_parent_synthesis, integrate the winning kernels/paths from both "
+                "parent_files and secondary_parent_files via clean runtime dispatch."
+            )
+        if strategic_directive is not None:
+            user_payload["leader_strategic_directive"] = strategic_directive
         parsed, usage = await _complete_json(
             self.llm,
             [

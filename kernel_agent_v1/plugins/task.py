@@ -25,6 +25,13 @@ class RouteTemplate:
 
 
 @dataclass(frozen=True)
+class RegimeRuleSpec:
+    regime_id: str
+    description: str = ""
+    conditions: tuple[tuple[str, str, float], ...] = ()
+
+
+@dataclass(frozen=True)
 class TaskInterfaceSpec:
     required_args: tuple[str, ...] = ()
     allowed_paths: tuple[str, ...] = ("kernel.py",)
@@ -105,6 +112,7 @@ class TaskSpec:
     evaluation: TaskEvaluationSpec = field(default_factory=TaskEvaluationSpec)
     prompt_requirements: TaskPromptRequirements = field(default_factory=TaskPromptRequirements)
     campaign: TaskCampaignSpec = field(default_factory=TaskCampaignSpec)
+    regimes: tuple[RegimeRuleSpec, ...] = ()
 
 
 def validate_python_sources(
@@ -519,6 +527,20 @@ def load_task_pack(pack_dir: str | Path) -> TaskPack:
         initial_subroutes=subroutes,
     )
 
+    regimes = tuple(
+        RegimeRuleSpec(
+            regime_id=str(item["regime_id"]),
+            description=str(item.get("description", "")),
+            conditions=tuple(
+                (str(c["field"]), str(c["op"]), float(c["value"]))
+                for c in item.get("conditions", ())
+                if isinstance(c, dict) and "field" in c and "op" in c and "value" in c
+            ),
+        )
+        for item in manifest.get("regimes", ())
+        if isinstance(item, dict) and item.get("regime_id")
+    )
+
     spec = TaskSpec(
         schema_version=str(manifest.get("schema_version") or "1.0"),
         task_id=str(manifest["task_id"]).strip(),
@@ -537,6 +559,7 @@ def load_task_pack(pack_dir: str | Path) -> TaskPack:
         evaluation=evaluation,
         prompt_requirements=prompt_requirements,
         campaign=campaign,
+        regimes=regimes,
     )
 
     knowledge_entries = load_knowledge_directory(

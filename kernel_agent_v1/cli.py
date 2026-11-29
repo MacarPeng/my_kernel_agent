@@ -23,6 +23,7 @@ from kernel_agent_v1.closed_loop_tester import ClosedLoopTester
 from kernel_agent_v1.dual_research import DualResearch
 from kernel_agent_v1.evaluator import FINAL_BLOCK_IDS, TrustedEvaluator
 from kernel_agent_v1.experiments import format_comparison_report, run_three_way_comparison
+from kernel_agent_v1.leader_researcher import LeaderResearcher
 from kernel_agent_v1.llm import (
     DeepSeekClient,
     DeepSeekCoderAdapter,
@@ -279,6 +280,14 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         )
         if args.dual_researcher else None
     )
+    leader_researcher = (
+        LeaderResearcher(
+            llm_client,
+            task_pack=task_pack,
+            review_interval=args.leader_review_interval,
+        )
+        if args.leader_researcher and route_campaign else None
+    )
 
     async def _generate_candidate(
         direction_id: str,
@@ -286,6 +295,9 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         target: TargetRef,
         repair_context: dict[str, Any] | None,
         parent_files: dict[str, str] | None,
+        *,
+        secondary_parent_files: dict[str, dict[str, str]] | None = None,
+        strategic_directive: dict[str, Any] | None = None,
     ) -> bool:
         feedback = None
         delivery = deliveries[0] if deliveries else None
@@ -294,7 +306,7 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
             if rt.controller.version_cap_reached or rt.controller.ledger.admission_frozen:
                 return False
             try:
-                design_role = "Design" if dual_research is not None else "Leader"
+                design_role = "Design" if (dual_research is not None or leader_researcher is not None) else "Leader"
                 with rt.timeline.measure(design_role, f"Plan from {trigger}"):
                     cmd, plan, usage = await res_adapter.plan_from_evidence(
                         researcher_id="res_main",
@@ -305,6 +317,8 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
                         dual_research=dual_research,
                         generation_feedback=feedback,
                         default_target=target,
+                        secondary_parent_files=secondary_parent_files,
+                        strategic_directive=strategic_directive,
                     )
             except LLMResponseFormatError as exc:
                 rt.controller.ledger.model_cost_used += exc.usage.cost_usd
@@ -330,6 +344,8 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
                     evt, pkg, usage = await coder_adapter.implement(
                         cmd, repair_context=repair_context, parent_files=parent_files,
                         content_addressed=route_campaign,
+                        secondary_parent_files=secondary_parent_files,
+                        strategic_directive=strategic_directive,
                     )
                     span.status = evt.event
             except LLMResponseFormatError as exc:
@@ -393,7 +409,17 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         target = TargetRef(delivery.version_id or "V1", delivery.artifact_id or task_pack.spec.seed_artifact_id)
         await _generate_candidate(root_route, [delivery], target, repair_context, None)
 
-    campaign = RouteCampaign(rt, _generate_candidate, res_adapter, task_pack=task_pack) if route_campaign else None
+    campaign = (
+        RouteCampaign(
+            rt,
+            _generate_candidate,
+            res_adapter,
+            task_pack=task_pack,
+            leader_researcher=leader_researcher,
+        )
+        if route_campaign
+        else None
+    )
     runner = AsyncKernelLabRunner(
         rt, hooks=AsyncRunnerHooks(
             on_research_evidence=None if campaign else _on_evidence,
@@ -448,6 +474,10 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
                 and evt.event == "gpu_job_finished"
             ),
         }
+    if leader_researcher is not None:
+        result["leader_researcher"] = leader_researcher.summary_dict(
+            rt.controller.global_best_version_id
+        )
     rt.store.write_json("run_result", result)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if args.max_versions is None or rt.controller.final_eval_completed else 2
@@ -535,6 +565,14 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument(
         "--dual-researcher", action="store_true",
         help="Run a parallel Diagnosis Researcher alongside Design (requires --deepseek-live).",
+    )
+    run_p.add_argument(
+        "--leader-researcher", action="store_true",
+        help="Enable slow-cadence Leader Researcher for Regime Pareto portfolio & non-greedy A->A+B->A+B+C trajectories (requires --deepseek-live --max-versions).",
+    )
+    run_p.add_argument(
+        "--leader-review-interval", type=int, default=3,
+        help="Versions closed between periodic Leader Researcher strategic reviews (default: 3).",
     )
     run_p.add_argument("--deepseek-model", type=str, default="deepseek-flash")
 
