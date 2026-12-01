@@ -18,20 +18,33 @@ from kernel_agent_v1.clock import SimClock
 from kernel_agent_v1.coder import Coder
 from kernel_agent_v1.dual_research import DualResearch
 from kernel_agent_v1.evaluator import TrustedEvaluator
-from kernel_agent_v1.gdn_campaign import GDN_ROOT_ROUTE, GDN_SUBROUTES
-from kernel_agent_v1.gdn_gpu_runner import _run_benchmark_block
-from kernel_agent_v1.gdn_task import (
-    load_official_definition,
-    load_official_workloads,
-    seed_gdn_candidate_source,
-    stratified_split_workblocks,
-    validate_gdn_candidate_sources,
-)
+from kernel_agent_v1.gpu_runner import _run_benchmark_block
 from kernel_agent_v1.leader import Leader
 from kernel_agent_v1.llm import LLMResponse, ScriptedDeepSeekClient
+from kernel_agent_v1.plugins import resolve_task_pack
 from kernel_agent_v1.protocol import CommandKind, EventType, EvidenceDelivery, TargetRef
 from kernel_agent_v1.store import RunStore
 from kernel_agent_v1.wiki import HardwareKnowledgePlugin, KernelWiki
+
+
+def _gdn_pack():
+    return resolve_task_pack("gdn-prefill")
+
+
+def _gdn_evaluator(device_id: str = "NVIDIA-L4:0") -> TrustedEvaluator:
+    return TrustedEvaluator.from_task_pack(_gdn_pack(), device_id=device_id)
+
+
+def _gdn_seed_source() -> str:
+    return _gdn_pack().seed_files()["kernel.py"]
+
+
+def _gdn_root_route() -> str:
+    return _gdn_pack().spec.campaign.root_route_id
+
+
+def _gdn_subroutes() -> tuple[str, ...]:
+    return tuple(r.direction_id for r in _gdn_pack().spec.campaign.initial_subroutes)
 
 
 class TimedBackend(SimulatedExecutionBackend):
@@ -44,43 +57,44 @@ class TimedBackend(SimulatedExecutionBackend):
 
 class TestGdnAdaptation(unittest.TestCase):
     def test_official_100_workloads_and_stratified_blocks(self) -> None:
-        defn = load_official_definition()
-        self.assertEqual(defn["name"], "gdn_prefill_qk4_v8_d128_k_last")
+        pack = _gdn_pack()
+        self.assertEqual(pack.definition["name"], "gdn_prefill_qk4_v8_d128_k_last")
 
-        rows = load_official_workloads()
+        rows = pack.load_workloads()
         self.assertEqual(len(rows), 100)
-        blocks = stratified_split_workblocks(rows)
+        blocks = pack.load_workblocks()
         self.assertEqual(set(blocks.keys()), {"W1", "W2", "W3", "W4"})
         for b, uids in blocks.items():
             self.assertEqual(len(uids), 25, b)
         all_uids = [u for uids in blocks.values() for u in uids]
         self.assertEqual(len(set(all_uids)), 100)
 
-        ev = TrustedEvaluator.from_official_gdn_dataset(device_id="NVIDIA-L4:0")
+        ev = _gdn_evaluator(device_id="NVIDIA-L4:0")
         self.assertEqual(len(ev.uuids), 100)
         self.assertEqual(ev.blocks["W1"], blocks["W1"])
 
     def test_gdn_abi_validator_and_coder_enforcement(self) -> None:
-        # Seed source passes strict GDN ABI check
-        seed_src = seed_gdn_candidate_source()
-        self.assertEqual(validate_gdn_candidate_sources({"kernel.py": seed_src}), [])
+        pack = _gdn_pack()
+        # Seed source passes strict GDN ABI check via TaskPack
+        seed_src = _gdn_seed_source()
+        self.assertEqual(pack.validate_sources({"kernel.py": seed_src}), [])
 
         # Wrong signature fails
         bad_sig = "import torch\ndef run(q, k, v):\n    return q, k\n"
-        errs = validate_gdn_candidate_sources({"kernel.py": bad_sig})
+        errs = pack.validate_sources({"kernel.py": bad_sig})
         self.assertTrue(any("ABI" in e for e in errs))
 
         # Forbidden import fails
         bad_imp = "import os\ndef run(q,k,v,state,A_log,a,dt_bias,b,cu_seqlens,scale):\n    return q, state\n"
-        errs2 = validate_gdn_candidate_sources({"kernel.py": bad_imp})
+        errs2 = pack.validate_sources({"kernel.py": bad_imp})
         self.assertTrue(any("disallowed import" in e for e in errs2))
 
-        # Coder with enforce_gdn_abi=True blocks invalid kernel with code_blocked
+        # Coder with TaskPack source_validator blocks invalid kernel with code_blocked
         with tempfile.TemporaryDirectory() as tmp:
             clock = SimClock()
             wiki = KernelWiki(HardwareKnowledgePlugin("NVIDIA-L4", "cuda-13.0/triton-3.8"))
             leader = Leader("r-gdn", wiki, "NVIDIA-L4", clock)
-            coder = Coder(Path(tmp), "r-gdn", clock, wiki=wiki, enforce_gdn_abi=True)
+            coder = Coder(Path(tmp), "r-gdn", clock, wiki=wiki, source_validator=pack.validate_sources)
             lookup = wiki.query("NVIDIA-L4", "gdn", ("l4", "ada", "gdn"), clock.now_iso())
             self.assertTrue(any(e.gpu_arch == "NVIDIA-L4" for e in lookup.hardware_entries))
 
@@ -126,7 +140,7 @@ class TestGdnAdaptation(unittest.TestCase):
     def test_real_gpu_cli_reserves_time_for_three_long_final_blocks(self) -> None:
         for timeout_override, final_timeout in ((None, 36_000), (3000, 3000), (2000, 2000)):
             with self.subTest(final_timeout=final_timeout), tempfile.TemporaryDirectory() as tmp:
-                evaluator = TrustedEvaluator.from_official_gdn_dataset()
+                evaluator = _gdn_evaluator()
                 backend = TimedBackend(evaluator)
                 backend.set_behavior("benchmark_block", {"duration_s": 115.0, "speedup": 1.2})
                 backend.set_behavior("final_eval", {"duration_s": 2500.0, "speedup": 1.2})
@@ -155,14 +169,14 @@ class TestGdnAdaptation(unittest.TestCase):
 
     def test_real_gpu_cli_allows_long_abba_before_final_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            backend = TimedBackend(TrustedEvaluator.from_official_gdn_dataset())
+            backend = TimedBackend(_gdn_evaluator())
             backend.set_behavior("benchmark_block", {"duration_s": 40.0, "speedup": 1.2})
             backend.set_behavior("improved:benchmark_block", {"duration_s": 40.0, "speedup": 2.0})
             backend.set_behavior("abba_retest", {"duration_s": 1050.0, "speedup": 2.0})
             replies = iter([
                 {"allowed_paths": ["kernel.py"], "preserve_target": False},
                 {"artifact_id": "improved", "entrypoint": "kernel.py",
-                 "files": {"kernel.py": seed_gdn_candidate_source() + "\n# optimized\n"}},
+                 "files": {"kernel.py": _gdn_seed_source() + "\n# optimized\n"}},
             ])
             client = ScriptedDeepSeekClient(lambda messages: next(replies))
             stdout = StringIO()
@@ -183,12 +197,14 @@ class TestGdnAdaptation(unittest.TestCase):
             )
 
     def test_version_cap_and_route_stagnation_independently_end_campaign(self) -> None:
+        subroutes = _gdn_subroutes()
+        root_route = _gdn_root_route()
         for cap, expected_versions, stop_reason in (
             (3, 3, "completed"),
-            (500, 1 + 3 * (len(GDN_SUBROUTES) + 1), "routes_exhausted"),
+            (500, 1 + 3 * (len(subroutes) + 1), "routes_exhausted"),
         ):
             with self.subTest(cap=cap), tempfile.TemporaryDirectory() as tmp:
-                backend = TimedBackend(TrustedEvaluator.from_official_gdn_dataset())
+                backend = TimedBackend(_gdn_evaluator())
                 backend.set_behavior("benchmark_block", {"duration_s": 1.0, "speedup": 1.2})
                 proposals = 0
                 discovery_calls = 0
@@ -198,7 +214,7 @@ class TestGdnAdaptation(unittest.TestCase):
                     request = json.loads(messages[-1].content)
                     if "routes" in request:
                         discovery_calls += 1
-                        parent = next(iter(GDN_SUBROUTES))
+                        parent = subroutes[0]
                         receipt = next(key for key, row in request["evidence"].items()
                                        if row["direction_id"] == parent)
                         # Later discovery calls repeat the same idea and must be rejected.
@@ -209,12 +225,12 @@ class TestGdnAdaptation(unittest.TestCase):
                             "falsification_test": "Check full-workload latency and correctness.",
                         }
                     if "head" not in request:
-                        self.assertIn(request["direction_id"], (*GDN_SUBROUTES, "gdn-discovered-0001"))
+                        self.assertIn(request["direction_id"], (*subroutes, "gdn-discovered-0001"))
                         return {"instruction": "Try another tile option."}
                     proposals += 1
                     return {
                         "artifact_id": "same-model-label", "entrypoint": "kernel.py",
-                        "files": {"kernel.py": seed_gdn_candidate_source() + f"\n# candidate {proposals}\n"},
+                        "files": {"kernel.py": _gdn_seed_source() + f"\n# candidate {proposals}\n"},
                     }
 
                 with patch("kernel_agent_v1.cli.SimulatedExecutionBackend", return_value=backend), \
@@ -239,10 +255,10 @@ class TestGdnAdaptation(unittest.TestCase):
                 routes = json.loads((Path(tmp) / "run_routes.json").read_text())["routes"]
                 self.assertEqual(discovery_calls, 4 if cap == 500 else 0)
                 if cap == 500:
-                    self.assertEqual(routes["gdn-discovered-0001"]["parent_direction_id"], next(iter(GDN_SUBROUTES)))
+                    self.assertEqual(routes["gdn-discovered-0001"]["parent_direction_id"], subroutes[0])
                     self.assertEqual(routes["gdn-discovered-0001"]["stagnation_count"], 3)
-                for route in GDN_SUBROUTES:
-                    self.assertEqual(routes[route]["parent_direction_id"], GDN_ROOT_ROUTE)
+                for route in subroutes:
+                    self.assertEqual(routes[route]["parent_direction_id"], root_route)
                     if cap == 500:
                         self.assertEqual(routes[route]["stagnation_count"], 3)
                         self.assertEqual(routes[route]["status"], "paused")
@@ -260,7 +276,7 @@ class TestGdnAdaptation(unittest.TestCase):
                 self.assertTrue(all(i > terminal_close and event.version_id == "V1" for i, event in final_jobs))
 
     def test_version_campaign_repairs_then_switches_with_verified_source(self) -> None:
-        first_route, next_route = list(GDN_SUBROUTES)[:2]
+        first_route, next_route = _gdn_subroutes()[:2]
 
         class RoutedBackend(TimedBackend):
             def _lookup_behavior(self, task_id, attempt_id, artifact_id, kind, block_id, inputs):
@@ -277,8 +293,8 @@ class TestGdnAdaptation(unittest.TestCase):
                 return {"duration_s": 1.0, "speedup": 1.2}
 
         with tempfile.TemporaryDirectory() as tmp:
-            backend = RoutedBackend(TrustedEvaluator.from_official_gdn_dataset())
-            seed = seed_gdn_candidate_source()
+            backend = RoutedBackend(_gdn_evaluator())
+            seed = _gdn_seed_source()
             coder_requests = []
 
             def reply(messages):
@@ -365,7 +381,7 @@ class TestGdnAdaptation(unittest.TestCase):
                     self.coder_input = request
                     return LLMResponse(json.dumps({
                         "artifact_id": "short-tile", "entrypoint": "kernel.py",
-                        "files": {"kernel.py": seed_gdn_candidate_source() + "\n# short tile\n"},
+                        "files": {"kernel.py": _gdn_seed_source() + "\n# short tile\n"},
                     }), "scripted")
 
             client = CoordinatedClient()
@@ -429,12 +445,25 @@ class TestGdnAdaptation(unittest.TestCase):
         def candidate():
             raise triton_error("unsupported AST node type: Break")
 
-        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
-        with patch("kernel_agent_v1.gdn_gpu_runner._build_reference_fn", return_value=lambda: ()), \
-             patch("kernel_agent_v1.gdn_gpu_runner._make_deterministic_gdn_inputs", return_value=()), \
-             patch("kernel_agent_v1.gdn_gpu_runner._load_python_entrypoint",
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *_a):
+                return False
+
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            no_grad=lambda: _NoGrad(),
+        )
+        pack = _gdn_pack()
+        with patch("kernel_agent_v1.gpu_runner.build_reference_target", return_value=lambda: ()), \
+             patch.object(pack, "make_inputs", return_value=()), \
+             patch("kernel_agent_v1.gpu_runner._resolve_packs", return_value=(pack, 0)), \
+             patch("kernel_agent_v1.gpu_runner.load_python_module",
                    return_value=SimpleNamespace(run=candidate)):
             result = _run_benchmark_block({
+                "task_pack": "gdn-prefill",
                 "attempt_id": "job-1/1", "candidate_path": "kernel.py", "block_id": "W1",
             }, torch)
 
@@ -445,11 +474,11 @@ class TestGdnAdaptation(unittest.TestCase):
 
     def test_candidate_compile_failure_reaches_leader_and_coder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            backend = SimulatedExecutionBackend(TrustedEvaluator.from_official_gdn_dataset())
+            backend = SimulatedExecutionBackend(_gdn_evaluator())
             backend.set_behavior("art-seed-v0:benchmark_block:W1", {
                 "compile_fail": True, "error": "unsupported AST node type: Break",
             })
-            source = seed_gdn_candidate_source()
+            source = _gdn_seed_source()
             replies = iter([
                 {"explanation": "Triton rejects break", "instruction": "Use a bounded loop"},
                 {"artifact_id": "art-seed-v0", "package_id": "pkg-0001",
@@ -518,24 +547,21 @@ class TestGdnAdaptation(unittest.TestCase):
     def test_fla_timing_baseline_selection_and_dispatch(self) -> None:
         import os
         import types
-        from kernel_agent_v1.gdn_gpu_runner import (
-            FLA_BASELINE_NAME,
-            FLA_COMMIT,
-            FLA_ENVIRONMENT,
-            _build_timing_baseline_fn,
-        )
 
-        defn = load_official_definition()
+        pack = _gdn_pack()
+        plugin = pack._plugin_module
+        assert plugin is not None
+
         # Missing fla on CUDA raises clear error (never silently fakes 300x vs reference)
-        with patch("kernel_agent_v1.gdn_gpu_runner.importlib.import_module", side_effect=ImportError("no fla")):
+        with patch.object(plugin.importlib, "import_module", side_effect=ImportError("no fla")):
             with self.assertRaises(RuntimeError) as ctx:
-                _build_timing_baseline_fn("fla", defn, cuda_available=True)
-            self.assertIn(FLA_COMMIT, str(ctx.exception))
+                pack.build_timing_baseline("fla", object(), None, cuda_available=True)
+            self.assertIn(plugin.FLA_COMMIT, str(ctx.exception))
 
         # Explicit reference fallback works
         fake_ref = object()
-        fn_ref, name_ref = _build_timing_baseline_fn(
-            "reference", defn, cuda_available=True, ref_fn=fake_ref
+        fn_ref, name_ref = pack.build_timing_baseline(
+            "reference", fake_ref, None, cuda_available=True
         )
         self.assertIs(fn_ref, fake_ref)
         self.assertEqual(name_ref, "reference")
@@ -568,10 +594,10 @@ class TestGdnAdaptation(unittest.TestCase):
             fused_recurrent_gated_delta_rule=_fake_recurrent,
             chunk_gated_delta_rule=_fake_chunk,
         )
-        with patch("kernel_agent_v1.gdn_gpu_runner.importlib.import_module", return_value=fake_mod):
-            fn, name = _build_timing_baseline_fn("fla", defn, cuda_available=True)
-            self.assertEqual(name, FLA_BASELINE_NAME)
-            for k, v in FLA_ENVIRONMENT.items():
+        with patch.object(plugin.importlib, "import_module", return_value=fake_mod):
+            fn, name = pack.build_timing_baseline("fla", fake_ref, None, cuda_available=True)
+            self.assertEqual(name, plugin.FLA_BASELINE_NAME)
+            for k, v in plugin.FLA_ENVIRONMENT.items():
                 self.assertEqual(os.environ.get(k), v)
             t64 = _FakeTensor(64)
             fn(t64, t64, t64, None, None, t64, None, t64, None, None)

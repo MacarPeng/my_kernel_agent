@@ -7,8 +7,9 @@ from kernel_agent_v1.backends import (
     SimulatedExecutionBackend,
     parse_ncu_csv,
 )
-from kernel_agent_v1.campaign import RouteCampaign
+from kernel_agent_v1.campaign import CandidateRequest, RouteCampaign
 from kernel_agent_v1.clock import Clock, RealClock, SimClock
+from kernel_agent_v1.context_manager import ContextArchive, ContextBudget, RunMemory
 from kernel_agent_v1.llm import (
     DeepSeekClient,
     DeepSeekCoderAdapter,
@@ -46,8 +47,11 @@ __all__ = [
     "AsyncKernelLabRunner",
     "AsyncRunnerHooks",
     "BudgetConfig",
+    "CandidateRequest",
     "Clock",
     "Command",
+    "ContextArchive",
+    "ContextBudget",
     "DeepSeekClient",
     "DeepSeekCoderAdapter",
     "DeepSeekConfig",
@@ -64,6 +68,7 @@ __all__ = [
     "RealSingleGpuBackend",
     "RouteCampaign",
     "RouteTemplate",
+    "RunMemory",
     "RuntimeConfig",
     "SchedulingDecision",
     "ScriptedDeepSeekClient",

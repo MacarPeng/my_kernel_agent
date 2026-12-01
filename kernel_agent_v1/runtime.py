@@ -10,6 +10,7 @@ from typing import Any, Callable
 from kernel_agent_v1.backends import ExecutionBackend, JobHandle, SimulatedExecutionBackend
 from kernel_agent_v1.clock import Clock, SimClock
 from kernel_agent_v1.coder import Coder
+from kernel_agent_v1.context_manager import ContextArchive, RunMemory
 from kernel_agent_v1.controller import Controller, SchedulingDecision
 from kernel_agent_v1.evaluator import TrustedEvaluator
 from kernel_agent_v1.judge import Judge
@@ -120,16 +121,22 @@ class KernelLabRuntime:
         hardware_pack: Any | None = None,
         task_pack: Any | None = None,
         use_measured_baselines: bool = False,
+        extra_inputs_provider: Callable[[TaskSpec], dict[str, Any]] | None = None,
     ) -> None:
         self.config = config or RuntimeConfig()
         self.hardware_pack = hardware_pack
         self.task_pack = task_pack
+        self.extra_inputs_provider = extra_inputs_provider
         if hardware_pack is not None:
             if not config or not config.gpu_name:
                 self.config.gpu_name = hardware_pack.gpu_name
         if task_pack is not None:
             self.config.protocol_name = task_pack.spec.protocol_name
             self.config.num_benchmark_blocks = task_pack.spec.evaluation.num_blocks
+            self.config.baseline_artifact_id = task_pack.spec.evaluation.baseline_artifact_id
+            self.config.candidate_failure_statuses = (
+                task_pack.spec.evaluation.candidate_failure_statuses
+            )
         self.clock = clock or SimClock()
         self.store = RunStore(run_dir)
         self.timeline = PipelineTimeline(self.clock)
@@ -140,6 +147,7 @@ class KernelLabRuntime:
                 min_gain_threshold=self.config.min_gain_threshold,
                 use_measured_baselines=use_measured_baselines,
             )
+            self.config.num_benchmark_blocks = len(self.evaluator.blocks)
         else:
             self.evaluator = TrustedEvaluator(
                 protocol=self.config.protocol_name,
@@ -169,6 +177,10 @@ class KernelLabRuntime:
         self.wiki = KernelWiki(hardware_plugin=hw_plugin)
         self.wiki.route_tree.min_gain_threshold = self.config.min_gain_threshold
         self.wiki.route_tree.stagnation_limit = self.config.stagnation_limit
+        self.run_memory = RunMemory()
+        self.context_archive = ContextArchive(
+            self.store.root / "context_archive", clock=self.clock
+        )
 
         self.leader = Leader(
             run_id=self.config.run_id,
@@ -196,6 +208,7 @@ class KernelLabRuntime:
             evaluator=self.evaluator,
             store=self.store,
             clock=self.clock,
+            candidate_failure_statuses=self.config.candidate_failure_statuses,
         )
         self.judge = Judge(
             run_id=self.config.run_id,
@@ -203,6 +216,10 @@ class KernelLabRuntime:
             clock=self.clock,
             min_gain_threshold=self.config.min_gain_threshold,
             require_abba_on_first_candidate=self.config.require_abba_on_first_candidate,
+            final_eval_blocks=tuple(
+                f"F{i + 1}" for i in range(max(1, int(self.config.final_eval_blocks)))
+            ),
+            baseline_artifact_id=self.config.baseline_artifact_id,
         )
 
         # Telemetry & logs
@@ -276,10 +293,12 @@ class KernelLabRuntime:
             "required_blocks": (
                 self.controller.active_version.required_blocks
                 if self.controller.active_version
-                else ["W1", "W2", "W3", "W4"]
+                else list(self.evaluator.blocks.keys())
             ),
             **task.metadata,
         }
+        if self.extra_inputs_provider is not None:
+            inputs.update(self.extra_inputs_provider(task))
         if extra_inputs_fn is not None:
             inputs.update(extra_inputs_fn(task))
 
@@ -540,7 +559,7 @@ class KernelLabRuntime:
                     kind=JobKind.BENCHMARK_BLOCK.value.replace("benchmark_block", "implement_kernel"),
                     research_id=rid,
                     direction_id=d_id,
-                    target=TargetRef(version_id="V0", artifact_id="fla-baseline"),
+                    target=TargetRef(version_id="V0", artifact_id=self.config.baseline_artifact_id),
                     hypothesis=spec["hypothesis"],
                     evidence_refs=(lookup.lookup_id,),
                     instruction=f"Implement {spec['artifact_id']}",

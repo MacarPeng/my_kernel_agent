@@ -1,0 +1,62 @@
+{
+  "rules": [
+    {
+      "rule_id": "a100-lmem-spill",
+      "bottleneck": "register_spill",
+      "when": {
+        "metric": "lmem_spill_bytes",
+        "op": ">",
+        "value": 0
+      },
+      "severity": "high",
+      "explanation_template": "Detected {value} B local memory spill on SM80 A100; spills degrade HBM2e streaming efficiency.",
+      "suggested_actions": [
+        "Reduce tile dimensions or num_stages to cut per-thread registers",
+        "Stage reusable tiles in SM80 shared memory (<= 80 KiB/CTA for 2 CTAs/SM)"
+      ]
+    },
+    {
+      "rule_id": "a100-high-regs",
+      "bottleneck": "register_pressure",
+      "when": {
+        "metric": "registers_per_thread",
+        "op": ">",
+        "value": 128
+      },
+      "severity": "medium",
+      "explanation_template": "High register count ({value} regs/thread > 128) caps SM80 warp occupancy below 50%.",
+      "suggested_actions": [
+        "Tune num_warps and tile shape to keep registers/thread <= 128"
+      ]
+    },
+    {
+      "rule_id": "a100-dram-bound",
+      "bottleneck": "memory_bandwidth_bound",
+      "when": {
+        "metric": "dram_throughput_pct",
+        "op": ">=",
+        "value": 70.0
+      },
+      "severity": "high",
+      "explanation_template": "DRAM throughput at {value}% of A100 peak (~2039 GB/s HBM2e) indicates memory-bandwidth bound execution.",
+      "suggested_actions": [
+        "Fuse elementwise pre/post epilogues to reduce HBM roundtrips",
+        "Use cp.async.cg 16B streaming loads and keep recurrent state in registers"
+      ]
+    },
+    {
+      "rule_id": "a100-low-occupancy",
+      "bottleneck": "low_occupancy",
+      "when": {
+        "metric": "achieved_occupancy_pct",
+        "op": "<",
+        "value": 25.0
+      },
+      "severity": "medium",
+      "explanation_template": "Achieved warp occupancy ({value}%) is below 25% across 108 SMs.",
+      "suggested_actions": [
+        "Increase grid parallelism (>= 108 CTAs) by splitting along head/V/K axes"
+      ]
+    }
+  ]
+}

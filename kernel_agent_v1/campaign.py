@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 import re
@@ -21,16 +21,26 @@ if TYPE_CHECKING:
 DEFAULT_CANDIDATE_FAILURES = frozenset({"compile_failed", "candidate_failed", "numerical_failed"})
 
 
+@dataclass(frozen=True)
+class CandidateRequest:
+    """Explicit structured payload passed to RouteCampaign's candidate generator."""
+
+    direction_id: str
+    deliveries: list[EvidenceDelivery]
+    target: TargetRef
+    repair_context: dict[str, Any] | None = None
+    parent_files: dict[str, str] | None = None
+    secondary_parent_files: dict[str, dict[str, str]] | None = None
+    strategic_directive: dict[str, Any] | None = None
+
+
 class RouteCampaign:
     """Task-agnostic multi-route search campaign with dynamic branch discovery."""
 
     def __init__(
         self,
         runtime: KernelLabRuntime,
-        generate: Callable[
-            [str, list[EvidenceDelivery], TargetRef, dict[str, Any] | None, dict[str, str] | None],
-            Awaitable[bool],
-        ],
+        generate: Callable[..., Awaitable[bool]],
         researcher: DeepSeekResearcherAdapter,
         *,
         task_pack: TaskPack | None = None,
@@ -45,11 +55,18 @@ class RouteCampaign:
         self.researcher = researcher
         self.task_pack = task_pack
         self.leader_researcher = leader_researcher
-        self._generate_accepts_strategic = (
-            len(inspect.signature(generate).parameters) >= 7
-            or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in inspect.signature(generate).parameters.values()
+        params = list(inspect.signature(generate).parameters.values())
+        self._generate_mode = (
+            "request"
+            if len(params) == 1 and params[0].kind != inspect.Parameter.VAR_POSITIONAL
+            else (
+                "strategic"
+                if any(
+                    p.name in ("secondary_parent_files", "strategic_directive")
+                    or p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params
+                )
+                else "legacy"
             )
         )
 
@@ -373,6 +390,12 @@ class RouteCampaign:
                     previous.artifact_id,
                     evidence.receipt_id,
                 )
+                rt.run_memory.record_failure(
+                    version_id=previous.version_id,
+                    direction_id=previous.direction_id,
+                    status=str(status),
+                    error=str(evidence.payload.get("error") or failure_kind),
+                )
                 if (
                     self.repairs_in_chain[previous.direction_id]
                     >= rt.config.budgets.max_compile_correctness_repairs
@@ -380,6 +403,27 @@ class RouteCampaign:
                     self._pause_route(previous.direction_id, "repair_limit_reached")
             elif previous.close_reason == "completed":
                 self.repairs_in_chain.pop(previous.direction_id, None)
+                if (
+                    previous.version_id == controller.global_best_version_id
+                    and previous.version_id != "V1"
+                ):
+                    win_summary = self._version_summary_text(
+                        previous.version_id, previous.artifact_id
+                    ) or f"Promoted {previous.version_id} on {previous.direction_id}"
+                    win_score = rt.judge.incumbent.geomean_speedup
+                    rt.run_memory.record_win(
+                        version_id=previous.version_id,
+                        direction_id=previous.direction_id,
+                        geomean_speedup=win_score,
+                        summary=win_summary,
+                    )
+                    rt.wiki.hardware_plugin.add_verified_lesson(
+                        topic=f"verified_{previous.direction_id}",
+                        scope=f"{rt.config.gpu_name} / {rt.config.protocol_name}",
+                        guidance=f"{previous.version_id} achieved {win_score:.3f}x: {win_summary}",
+                        source=f"run:{rt.config.run_id}:{previous.version_id}",
+                        keywords=(previous.direction_id, "verified", "promoted"),
+                    )
             self.save_routes()
 
         if controller.version_search_finished or controller.gpu_halt_reason:
@@ -484,23 +528,34 @@ class RouteCampaign:
                 "gpu": rt.config.gpu_name,
                 "files": files,
             }
-        if self._generate_accepts_strategic:
+        req = CandidateRequest(
+            direction_id=route,
+            deliveries=deliveries,
+            target=TargetRef(version_id, target.artifact_id),
+            repair_context=repair_context,
+            parent_files=None if repair else files,
+            secondary_parent_files=secondary_parent_files,
+            strategic_directive=strategic_directive,
+        )
+        if self._generate_mode == "request":
+            submitted = await self.generate(req)
+        elif self._generate_mode == "strategic":
             submitted = await self.generate(
-                route,
-                deliveries,
-                TargetRef(version_id, target.artifact_id),
-                repair_context,
-                None if repair else files,
-                secondary_parent_files=secondary_parent_files,
-                strategic_directive=strategic_directive,
+                req.direction_id,
+                req.deliveries,
+                req.target,
+                req.repair_context,
+                req.parent_files,
+                secondary_parent_files=req.secondary_parent_files,
+                strategic_directive=req.strategic_directive,
             )
         else:
             submitted = await self.generate(
-                route,
-                deliveries,
-                TargetRef(version_id, target.artifact_id),
-                repair_context,
-                None if repair else files,
+                req.direction_id,
+                req.deliveries,
+                req.target,
+                req.repair_context,
+                req.parent_files,
             )
         if submitted and repair:
             self.repairs_in_chain[route] += 1

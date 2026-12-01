@@ -155,33 +155,6 @@ class TrustedEvaluator:
             use_measured_baselines=use_measured_baselines,
         )
 
-    @classmethod
-    def from_official_gdn_dataset(
-        cls,
-        device_id: str = "NVIDIA-L4:0",
-        min_gain_threshold: float = 0.01,
-        use_measured_baselines: bool = False,
-    ) -> "TrustedEvaluator":
-        """Construct TrustedEvaluator pinned to the 100 official GDN UUIDs & stratified W1..W4."""
-        from kernel_agent_v1.gdn_task import (
-            load_official_workloads,
-            stratified_split_workblocks,
-        )
-
-        rows = load_official_workloads()
-        blocks = stratified_split_workblocks(rows)
-        uuids = tuple(uid for b in BLOCK_IDS for uid in blocks[b])
-        return cls(
-            protocol=GDN_PROTOCOL,
-            device_id=device_id,
-            total_cases=len(uuids),
-            num_blocks=len(BLOCK_IDS),
-            min_gain_threshold=min_gain_threshold,
-            uuids=uuids,
-            blocks=blocks,
-            use_measured_baselines=use_measured_baselines,
-        )
-
     def _case_latencies(
         self, uuid: str, row: dict[str, Any], issues: list[str]
     ) -> tuple[float, float]:
@@ -373,7 +346,7 @@ class TrustedEvaluator:
 
         all_correct = len(all_cases) > 0 and all(c.correct for c in all_cases)
         if not all_correct:
-            issues.append("not all 100 cases passed correctness")
+            issues.append(f"not all {len(self.expected_uuid_set)} cases passed correctness")
 
         geomean = geometric_mean([c.speedup for c in all_cases]) if all_cases else 0.0
         valid = (

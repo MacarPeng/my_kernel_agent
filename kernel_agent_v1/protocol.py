@@ -492,3 +492,9 @@ class RuntimeConfig:
     snapshot_interval: int = 10
     budgets: BudgetConfig = field(default_factory=BudgetConfig)
     finalize_when_admission_frozen: bool = False
+    baseline_artifact_id: str = "baseline"
+    candidate_failure_statuses: tuple[str, ...] = (
+        "compile_failed",
+        "candidate_failed",
+        "numerical_failed",
+    )

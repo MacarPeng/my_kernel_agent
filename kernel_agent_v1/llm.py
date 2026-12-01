@@ -9,9 +9,20 @@ import hashlib
 import json
 import os
 from typing import TYPE_CHECKING, Any, Callable
+import urllib.error
 import urllib.request
 
 from kernel_agent_v1.coder import Coder
+from kernel_agent_v1.context_manager import (
+    ContextArchive,
+    ContextBudget,
+    RunMemory,
+    compact_branch_context,
+    compact_diagnoses,
+    compact_evidence_payload,
+    compact_wiki_lookup,
+    fit_user_payload,
+)
 from kernel_agent_v1.leader import Hypothesis, Leader, ResearchNote
 from kernel_agent_v1.protocol import (
     CodePackage,
@@ -42,6 +53,7 @@ class DeepSeekConfig:
     max_tokens: int = 32768
     timeout_s: float = 600.0
     live_enabled: bool = False  # Intentionally False until user chooses to wire live API
+    max_retries: int = 3
     input_cost_per_1m: float = 0.27
     output_cost_per_1m: float = 1.10
 
@@ -98,7 +110,15 @@ class LLMResponse:
             and lines[-1].strip() == "```"
         ):
             text = "\n".join(lines[1:-1]).strip()
-        parsed = json.loads(text)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            # Fallback: extract the first balanced JSON object if brief prose wraps it
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end <= start:
+                raise
+            parsed = json.loads(text[start : end + 1])
         if not isinstance(parsed, dict):
             raise ValueError("expected a JSON object")
         return parsed
@@ -141,6 +161,8 @@ async def _complete_json(
 
 class DeepSeekClient(LLMClient):
     """DeepSeek API client skeleton (disabled by default until live_enabled=True & API key set)."""
+
+    handles_transient_retries: bool = True
 
     def __init__(
         self,
@@ -216,7 +238,23 @@ class DeepSeekClient(LLMClient):
     async def complete(
         self, messages: list[LLMMessage], *, json_mode: bool = True
     ) -> LLMResponse:
-        return await asyncio.to_thread(self._sync_request, messages, json_mode)
+        max_attempts = max(1, int(self.config.max_retries))
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await asyncio.to_thread(self._sync_request, messages, json_mode)
+            except LLMNotConfiguredError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if (exc.code == 429 or 500 <= exc.code < 600) and attempt < max_attempts:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+                raise
+            except OSError:
+                if attempt < max_attempts:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+                raise
+        raise RuntimeError("DeepSeekClient retry loop terminated unexpectedly")
 
 
 class ScriptedDeepSeekClient(LLMClient):
@@ -261,11 +299,17 @@ class DeepSeekResearcherAdapter:
         task_definition: dict[str, Any] | None = None,
         task_pack: Any | None = None,
         hardware_pack: Any | None = None,
+        context_budget: ContextBudget | None = None,
+        run_memory: RunMemory | None = None,
+        context_archive: ContextArchive | None = None,
     ) -> None:
         self.llm = llm
         self.leader = leader
         self.task_pack = task_pack
         self.hardware_pack = hardware_pack or getattr(leader.wiki.hardware_plugin, "hardware_pack", None)
+        self.context_budget = context_budget or ContextBudget()
+        self.run_memory = run_memory
+        self.context_archive = context_archive
         self.task_definition = (
             task_definition
             if task_definition is not None
@@ -284,9 +328,25 @@ class DeepSeekResearcherAdapter:
                 "Use the full benchmark and reference correctness to test the hypothesis."
             )
         )
+        raw_ctx = dict(context)
+        if self.run_memory is not None:
+            mem = self.run_memory.to_prompt_dict()
+            if mem:
+                raw_ctx["run_memory"] = mem
+        bounded_ctx = compact_branch_context(raw_ctx, self.context_budget)
+        bounded_ctx = fit_user_payload(bounded_ctx, self.context_budget)
+        if self.context_archive is not None:
+            ref = self.context_archive.record_if_compacted(
+                role="branch_discovery",
+                raw_payload=raw_ctx,
+                compacted_payload=bounded_ctx,
+                direction_id=raw_ctx.get("direction_id"),
+            )
+            if ref is not None:
+                bounded_ctx["_context_archive_ref"] = ref
         return await _complete_json(self.llm, [
             LLMMessage("system", branch_prompt),
-            LLMMessage("user", json.dumps(context, ensure_ascii=False)),
+            LLMMessage("user", json.dumps(bounded_ctx, ensure_ascii=False)),
         ])
 
     async def plan_from_evidence(
@@ -340,34 +400,61 @@ class DeepSeekResearcherAdapter:
             f'"command_kind":"implement_kernel","instruction":"fuse gating and update",'
             f'"deliverable":"{entrypoint_file}","allowed_paths":{json.dumps(default_allowed_paths)},"workload_ids":[],"preserve_target":false}}'
         )
-        user_payload = {
+        raw_lookup = lookup.to_dict()
+        raw_evidence = [
+            {
+                "receipt_id": d.receipt_id,
+                "result_kind": d.result_kind,
+                "version_id": d.version_id,
+                "artifact_id": d.artifact_id,
+                "block_id": d.block_id,
+                "payload": d.payload,
+            }
+            for d in deliveries
+        ]
+        raw_user_payload: dict[str, Any] = {
             "research_id": rid,
             "direction_id": direction_id,
-            "wiki_lookup": lookup.to_dict(),
-            "evidence": [
-                {
-                    "receipt_id": d.receipt_id,
-                    "result_kind": d.result_kind,
-                    "version_id": d.version_id,
-                    "artifact_id": d.artifact_id,
-                    "block_id": d.block_id,
-                    "payload": d.payload,
-                }
-                for d in deliveries
-            ],
+            "wiki_lookup": raw_lookup,
+            "evidence": raw_evidence,
             "target": {
                 "version_id": default_target.version_id,
                 "artifact_id": default_target.artifact_id,
             },
         }
+        user_payload: dict[str, Any] = {
+            "research_id": rid,
+            "direction_id": direction_id,
+            "wiki_lookup": compact_wiki_lookup(
+                raw_lookup,
+                budget=self.context_budget,
+                strip_hardware_spec=self.hardware_pack is not None,
+            ),
+            "evidence": [
+                {**ev, "payload": compact_evidence_payload(ev["payload"], self.context_budget)}
+                for ev in raw_evidence
+            ],
+            "target": dict(raw_user_payload["target"]),
+        }
+        if self.run_memory is not None:
+            mem = self.run_memory.to_prompt_dict()
+            if mem:
+                raw_user_payload["run_memory"] = mem
+                user_payload["run_memory"] = mem
         if self.task_pack is not None:
-            user_payload["task_requirements"] = self.task_pack.prompt_requirements_dict()
+            tr = self.task_pack.prompt_requirements_dict()
+            raw_user_payload["task_requirements"] = tr
+            user_payload["task_requirements"] = tr
         if self.hardware_pack is not None:
-            user_payload["hardware_spec"] = self.hardware_pack.prompt_summary()
+            hs = self.hardware_pack.prompt_summary()
+            raw_user_payload["hardware_spec"] = hs
+            user_payload["hardware_spec"] = hs
         if generation_feedback:
+            raw_user_payload["previous_generation_failure"] = generation_feedback
             user_payload["previous_generation_failure"] = generation_feedback
             sys_prompt += " Address the previous generation failure in your new plan."
         if parent_files is not None:
+            raw_user_payload["parent_files"] = parent_files
             user_payload["parent_files"] = parent_files
             if strategic_directive is None:
                 sys_prompt += (
@@ -376,8 +463,10 @@ class DeepSeekResearcherAdapter:
                     "and return an implement_kernel instruction."
                 )
         if secondary_parent_files is not None:
+            raw_user_payload["secondary_parent_files"] = secondary_parent_files
             user_payload["secondary_parent_files"] = secondary_parent_files
         if strategic_directive is not None:
+            raw_user_payload["leader_strategic_directive"] = strategic_directive
             user_payload["leader_strategic_directive"] = strategic_directive
             act = str(strategic_directive.get("action") or "")
             if act == "staged_trajectory":
@@ -416,9 +505,16 @@ class DeepSeekResearcherAdapter:
                     "and return an implement_kernel instruction."
                 )
         if self.task_definition is not None:
+            raw_user_payload["task_definition"] = self.task_definition
             user_payload["task_definition"] = self.task_definition
         if repair_context is not None:
-            user_payload["repair_context"] = repair_context
+            raw_user_payload["repair_context"] = repair_context
+            compact_repair = dict(repair_context)
+            if isinstance(compact_repair.get("diagnostic"), dict):
+                compact_repair["diagnostic"] = compact_evidence_payload(
+                    compact_repair["diagnostic"], self.context_budget
+                )
+            user_payload["repair_context"] = compact_repair
             sys_prompt += (
                 " Diagnose the candidate failure from the evidence and source. "
                 "Explain the cause and issue an implement_kernel instruction to repair the target "
@@ -429,8 +525,13 @@ class DeepSeekResearcherAdapter:
         if design_evidence is not None:
             initial_diagnoses = dual_research.relevant_diagnoses(design_evidence)
             sys_prompt += " Conclusions for ancestor versions are historical, not measurements of this target."
-            user_payload["available_diagnoses"] = initial_diagnoses
-            user_payload["pending_diagnostics"] = dual_research.pending_for(design_evidence)
+            raw_user_payload["available_diagnoses"] = initial_diagnoses
+            user_payload["available_diagnoses"] = compact_diagnoses(
+                initial_diagnoses, self.context_budget
+            )
+            pending_diags = dual_research.pending_for(design_evidence)
+            raw_user_payload["pending_diagnostics"] = pending_diags
+            user_payload["pending_diagnostics"] = pending_diags
             sys_prompt += (
                 " You are the Design Researcher. Issue implement_kernel; Diagnosis owns GPU "
                 "diagnostics. Use the evidence now available and cite used conclusion IDs in "
@@ -438,11 +539,23 @@ class DeepSeekResearcherAdapter:
                 "diagnostic to make the design, return wait_for_diagnostic_task_id and finite "
                 "positive wait_seconds, along with your fallback instruction for expiry."
             )
+        bounded_user_payload = fit_user_payload(user_payload, self.context_budget)
+        if self.context_archive is not None:
+            ref = self.context_archive.record_if_compacted(
+                role="design",
+                raw_payload=raw_user_payload,
+                compacted_payload=bounded_user_payload,
+                direction_id=direction_id,
+                version_id=default_target.version_id,
+                artifact_id=default_target.artifact_id,
+            )
+            if ref is not None:
+                bounded_user_payload["_context_archive_ref"] = ref
         parsed, usage = await _complete_json(
             self.llm,
             [
                 LLMMessage("system", sys_prompt),
-                LLMMessage("user", json.dumps(user_payload, ensure_ascii=False)),
+                LLMMessage("user", json.dumps(bounded_user_payload, ensure_ascii=False)),
             ],
         )
 
@@ -471,7 +584,8 @@ class DeepSeekResearcherAdapter:
                             "Otherwise return an empty JSON object."
                         )),
                         LLMMessage("user", json.dumps({
-                            "plan": parsed, "new_diagnoses": new_diagnoses,
+                            "plan": parsed,
+                            "new_diagnoses": compact_diagnoses(new_diagnoses, self.context_budget),
                             "task_definition": self.task_definition,
                         }, ensure_ascii=False)),
                     ])
@@ -569,11 +683,15 @@ class DeepSeekCoderAdapter:
         task_definition: dict[str, Any] | None = None,
         task_pack: Any | None = None,
         hardware_pack: Any | None = None,
+        context_budget: ContextBudget | None = None,
+        context_archive: ContextArchive | None = None,
     ) -> None:
         self.llm = llm
         self.coder = coder
         self.task_pack = task_pack
         self.hardware_pack = hardware_pack
+        self.context_budget = context_budget or ContextBudget(max_user_chars=48_000)
+        self.context_archive = context_archive
         self.task_definition = (
             task_definition
             if task_definition is not None
@@ -599,7 +717,7 @@ class DeepSeekCoderAdapter:
             else "triton, torch, math, typing, functools"
         )
         artifact_prefix = (
-            self.task_pack.spec.artifact_prefix if self.task_pack is not None else "gdn"
+            self.task_pack.spec.artifact_prefix if self.task_pack is not None else "cand"
         )
         sys_prompt = (
             "You are KernelLab Coder. Output valid JSON with keys: artifact_id, entrypoint "
@@ -611,35 +729,62 @@ class DeepSeekCoderAdapter:
             f'Example JSON shape: {{"artifact_id":"optimized-kernel","entrypoint":"{entrypoint_file}",'
             f'"files":{{"{entrypoint_file}":"<complete implementation>"}}}}'
         )
+        raw_coder_payload = command.to_dict()
         user_payload = command.to_dict()
         if self.task_definition is not None:
+            raw_coder_payload["task_definition"] = self.task_definition
             user_payload["task_definition"] = self.task_definition
         if self.task_pack is not None:
-            user_payload["task_requirements"] = self.task_pack.prompt_requirements_dict()
+            tr = self.task_pack.prompt_requirements_dict()
+            raw_coder_payload["task_requirements"] = tr
+            user_payload["task_requirements"] = tr
         if self.hardware_pack is not None:
-            user_payload["hardware_spec"] = self.hardware_pack.prompt_summary()
+            hs = self.hardware_pack.prompt_summary()
+            raw_coder_payload["hardware_spec"] = hs
+            user_payload["hardware_spec"] = hs
         if repair_context is not None:
-            user_payload["repair_context"] = repair_context
+            raw_coder_payload["repair_context"] = repair_context
+            compact_repair = dict(repair_context)
+            if isinstance(compact_repair.get("diagnostic"), dict):
+                compact_repair["diagnostic"] = compact_evidence_payload(
+                    compact_repair["diagnostic"], self.context_budget
+                )
+            user_payload["repair_context"] = compact_repair
             sys_prompt += (
                 " Use the failed source and diagnostic in repair_context to implement "
                 "the Leader's repair instruction. Return the complete corrected files."
             )
         if parent_files is not None:
+            raw_coder_payload["parent_files"] = parent_files
             user_payload["parent_files"] = parent_files
             sys_prompt += " Apply the instruction to the supplied parent source."
         if secondary_parent_files is not None:
+            raw_coder_payload["secondary_parent_files"] = secondary_parent_files
             user_payload["secondary_parent_files"] = secondary_parent_files
             sys_prompt += (
                 " For cross_parent_synthesis, integrate the winning kernels/paths from both "
                 "parent_files and secondary_parent_files via clean runtime dispatch."
             )
         if strategic_directive is not None:
+            raw_coder_payload["leader_strategic_directive"] = strategic_directive
             user_payload["leader_strategic_directive"] = strategic_directive
+        bounded_coder_payload = fit_user_payload(user_payload, self.context_budget)
+        if self.context_archive is not None:
+            ref = self.context_archive.record_if_compacted(
+                role="coder",
+                raw_payload=raw_coder_payload,
+                compacted_payload=bounded_coder_payload,
+                direction_id=command.head.direction_id,
+                version_id=command.head.target.version_id,
+                artifact_id=command.head.target.artifact_id,
+            )
+            if ref is not None:
+                bounded_coder_payload["_context_archive_ref"] = ref
         parsed, usage = await _complete_json(
             self.llm,
             [
                 LLMMessage("system", sys_prompt),
-                LLMMessage("user", json.dumps(user_payload, ensure_ascii=False)),
+                LLMMessage("user", json.dumps(bounded_coder_payload, ensure_ascii=False)),
             ],
         )
         if repair_context is not None or content_addressed:

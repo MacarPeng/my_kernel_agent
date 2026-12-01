@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Independent cold-L2 paired ABBA final evaluator for AKA vs KernelLab comparison.
-
-Both candidates must expose the Atrex-Bench `chunk_gated_delta_rule_state` ABI:
-    class Model(nn.Module):
-        def __init__(self, chunk_size: int = 64): ...
-        def forward(self, k, w, u, g, initial_state, initial_state_indices) -> dict[str, Tensor]: ...
+"""Independent cold-L2 paired ABBA final evaluator for any pluggable TaskPack.
 
 Usage:
     python3 scripts/colab_aka_compare/paired_final_eval.py \
+        --task atrex-gdn-state \
         --candidate-a /path/to/aka_best/model.py \
         --label-a AKA \
         --candidate-b /path/to/my_agent_best/kernel.py \
@@ -25,21 +21,24 @@ import sys
 
 import torch
 
-from kernel_agent_v1.atrex_gpu_runner import (
-    _build_reference_model_cls,
-    _check_outputs,
-    _fingerprint_initial_state,
-    _initial_state_unchanged,
-    _load_python_module,
-    _load_task_assets,
-    _make_deterministic_atrex_inputs,
-    _make_l2_flush_buffer,
-    _time_cuda_model,
+from kernel_agent_v1.gpu_runner import (
+    build_reference_target,
+    check_outputs_generic,
+    fingerprint_guarded_inputs,
+    instantiate_callable,
+    invoke_callable,
+    load_python_module,
+    make_l2_flush_buffer,
+    time_cuda_callable,
+    verify_guarded_inputs_unchanged,
 )
+from kernel_agent_v1.plugins import resolve_hardware_pack, resolve_task_pack
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Head-to-head cold-L2 ABBA evaluator (25 shapes)")
+    parser = argparse.ArgumentParser(description="Head-to-head cold-L2 ABBA evaluator for any TaskPack")
+    parser.add_argument("--task", default="atrex-gdn-state", help="TaskPack id or directory path")
+    parser.add_argument("--hardware", default=None, help="Optional HardwarePack id or directory path")
     parser.add_argument("--candidate-a", required=True, type=Path, help="Candidate A source (e.g. AKA winner)")
     parser.add_argument("--label-a", default="AKA")
     parser.add_argument("--candidate-b", required=True, type=Path, help="Candidate B source (e.g. KernelLab winner)")
@@ -55,13 +54,18 @@ def main(argv: list[str] | None = None) -> int:
 
     device = "cuda:0"
     gpu_name = torch.cuda.get_device_name(0)
-    flush_buf = _make_l2_flush_buffer(torch, device)
+    hw_pack = resolve_hardware_pack(args.hardware or gpu_name, fallback_generic=True)
+    flush_bytes = hw_pack.l2_flush_bytes
+    flush_buf = make_l2_flush_buffer(torch, device, flush_bytes)
 
-    task_pack, rows, _ = _load_task_assets()
-    ref_cls = _build_reference_model_cls(task_pack.definition)
-    mod_a = _load_python_module(args.candidate_a.resolve(), "paired_cand_a")
-    mod_b = _load_python_module(args.candidate_b.resolve(), "paired_cand_b")
-    cls_a, cls_b = mod_a.Model, mod_b.Model
+    task_pack = resolve_task_pack(args.task)
+    rows = task_pack.load_workloads()
+    symbol = task_pack.spec.entrypoint_symbol
+    ref_target = build_reference_target(task_pack)
+    mod_a = load_python_module(args.candidate_a.resolve(), "paired_cand_a")
+    mod_b = load_python_module(args.candidate_b.resolve(), "paired_cand_b")
+    target_a = getattr(mod_a, symbol)
+    target_b = getattr(mod_b, symbol)
 
     results = []
     ratios_b_over_a = []
@@ -70,53 +74,75 @@ def main(argv: list[str] | None = None) -> int:
     a_pass = 0
     b_pass = 0
 
-    print(f"GPU: {gpu_name} | Shapes: {len(rows)} | Cold-L2 flush: 64 MB | warmup={args.warmup} iters={args.iters}")
+    print(
+        f"GPU: {gpu_name} | Task: {task_pack.spec.task_id} | Shapes: {len(rows)} | "
+        f"Cold-L2 flush: {flush_bytes // (1024 * 1024)} MB | warmup={args.warmup} iters={args.iters}"
+    )
     print(f"{'Shape':<18} {'Ref(ms)':>9} {args.label_a+'(ms)':>10} {args.label_b+'(ms)':>10} {'B/A':>8} {'A_ok':>6} {'B_ok':>6}")
     print("-" * 74)
 
     for row in rows:
-        init_kwargs = dict(row.get("init_kwargs") or {})
-        inp = _make_deterministic_atrex_inputs(row, torch, device)
-        ref_m = ref_cls(**init_kwargs)
-        m_a = cls_a(**init_kwargs)
-        m_b = cls_b(**init_kwargs)
+        inp = task_pack.make_inputs(row, torch, device)
+        ref_fn = instantiate_callable(ref_target, row)
+        fn_a = instantiate_callable(target_a, row)
+        fn_b = instantiate_callable(target_b, row)
 
         with torch.no_grad():
-            ref_out = ref_m(**inp)
-            fp_a = _fingerprint_initial_state(inp["initial_state"], inp["initial_state_indices"], torch)
-            out_a = m_a(**inp)
-        if not _initial_state_unchanged(inp["initial_state"], inp["initial_state_indices"], fp_a, torch):
-            ok_a, msg_a = False, "Candidate A mutated initial_state in place"
+            ref_out = invoke_callable(ref_fn, inp)
+            fp_a = fingerprint_guarded_inputs(
+                inp, task_pack.spec.correctness.forbid_inplace_args, task_pack.spec.interface.required_args, torch
+            )
+            out_a = invoke_callable(fn_a, inp)
+        unchanged_a, mut_msg_a = verify_guarded_inputs_unchanged(
+            inp, fp_a, task_pack.spec.interface.required_args, torch
+        )
+        if not unchanged_a:
+            ok_a, msg_a = False, mut_msg_a
             del out_a, inp
             torch.cuda.empty_cache()
-            inp = _make_deterministic_atrex_inputs(row, torch, device)
+            inp = task_pack.make_inputs(row, torch, device)
         else:
-            ok_a, msg_a = _check_outputs(out_a, ref_out, torch)
+            custom_a = task_pack.check_correctness(out_a, ref_out, torch)
+            ok_a, msg_a = (
+                custom_a
+                if custom_a is not None
+                else check_outputs_generic(out_a, ref_out, task_pack.spec.correctness, torch)
+            )
             del out_a
         del fp_a
         torch.cuda.empty_cache()
 
         with torch.no_grad():
-            fp_b = _fingerprint_initial_state(inp["initial_state"], inp["initial_state_indices"], torch)
-            out_b = m_b(**inp)
-        if not _initial_state_unchanged(inp["initial_state"], inp["initial_state_indices"], fp_b, torch):
-            ok_b, msg_b = False, "Candidate B mutated initial_state in place"
+            fp_b = fingerprint_guarded_inputs(
+                inp, task_pack.spec.correctness.forbid_inplace_args, task_pack.spec.interface.required_args, torch
+            )
+            out_b = invoke_callable(fn_b, inp)
+        unchanged_b, mut_msg_b = verify_guarded_inputs_unchanged(
+            inp, fp_b, task_pack.spec.interface.required_args, torch
+        )
+        if not unchanged_b:
+            ok_b, msg_b = False, mut_msg_b
             del out_b, ref_out, inp
             torch.cuda.empty_cache()
-            inp = _make_deterministic_atrex_inputs(row, torch, device)
+            inp = task_pack.make_inputs(row, torch, device)
         else:
-            ok_b, msg_b = _check_outputs(out_b, ref_out, torch)
+            custom_b = task_pack.check_correctness(out_b, ref_out, torch)
+            ok_b, msg_b = (
+                custom_b
+                if custom_b is not None
+                else check_outputs_generic(out_b, ref_out, task_pack.spec.correctness, torch)
+            )
             del out_b, ref_out
         del fp_b
         torch.cuda.empty_cache()
         a_pass += int(ok_a)
         b_pass += int(ok_b)
 
-        ref_ms = _time_cuda_model(ref_m, inp, torch, warmup=2, iters=5, flush_buf=flush_buf)
-        a1 = _time_cuda_model(m_a, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
-        b1 = _time_cuda_model(m_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
-        b2 = _time_cuda_model(m_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
-        a2 = _time_cuda_model(m_a, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+        ref_ms = time_cuda_callable(ref_fn, inp, torch, warmup=2, iters=5, flush_buf=flush_buf)
+        a1 = time_cuda_callable(fn_a, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+        b1 = time_cuda_callable(fn_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+        b2 = time_cuda_callable(fn_b, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+        a2 = time_cuda_callable(fn_a, inp, torch, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
         del inp
         torch.cuda.empty_cache()
         a_ms = 0.5 * (a1 + a2)
@@ -156,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {
         "gpu": gpu_name,
+        "task_id": task_pack.spec.task_id,
         "total_shapes": len(rows),
         "label_a": args.label_a,
         "label_b": args.label_b,

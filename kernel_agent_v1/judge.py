@@ -39,6 +39,7 @@ class Judge:
         min_gain_threshold: float = 0.01,
         require_abba_on_first_candidate: bool = False,
         final_eval_blocks: tuple[str, ...] = ("F1", "F2", "F3"),
+        baseline_artifact_id: str = "baseline",
     ) -> None:
         self.run_id = run_id
         self.evaluator = evaluator
@@ -46,6 +47,7 @@ class Judge:
         self.min_gain_threshold = min_gain_threshold
         self.require_abba_on_first_candidate = require_abba_on_first_candidate
         self.final_eval_blocks = final_eval_blocks
+        self.baseline_artifact_id = baseline_artifact_id
         self.incumbent = IncumbentState()
         self._evt_seq = 0
         self._deliv_seq = 0
@@ -218,12 +220,12 @@ class Judge:
                     "rel_gain_vs_incumbent": rel_gain,
                     "expected_incumbent_id": self.incumbent.version_id or "V0",
                     "expected_incumbent_artifact_id": self.incumbent.artifact_id
-                    or "fla-baseline",
+                    or self.baseline_artifact_id,
                 },
                 extra_header={
                     "expected_incumbent_id": self.incumbent.version_id or "V0",
                     "expected_incumbent_artifact_id": self.incumbent.artifact_id
-                    or "fla-baseline",
+                    or self.baseline_artifact_id,
                     "incumbent_speedup": self.incumbent.geomean_speedup,
                     "candidate_speedup": agg.geomean_speedup,
                 },
@@ -265,7 +267,7 @@ class Judge:
             )
 
         inc_ver = p.get("incumbent_version_id") or "V0"
-        inc_art = p.get("incumbent_artifact_id") or "fla-baseline"
+        inc_art = p.get("incumbent_artifact_id") or self.baseline_artifact_id
         cand_ver = str(p.get("candidate_version_id") or delivery.version_id or "")
         cand_art = str(p.get("candidate_artifact_id") or delivery.artifact_id or "")
         abba = self.evaluator.evaluate_abba(

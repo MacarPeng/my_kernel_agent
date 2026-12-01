@@ -11,11 +11,12 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, IO
 
 from kernel_agent_v1.clock import Clock
 from kernel_agent_v1.evaluator import TrustedEvaluator
@@ -409,11 +410,38 @@ class SimulatedExecutionBackend(ExecutionBackend):
 
 
 class LocalSubprocessBackend(ExecutionBackend):
-    """Real subprocess execution backend with process-group isolation & idempotent stop."""
+    """Real subprocess execution backend with process-group isolation, log files (no pipe deadlock), & idempotent stop."""
 
-    def __init__(self) -> None:
-        self._processes: dict[str, subprocess.Popen[bytes]] = {}
+    def __init__(
+        self,
+        *,
+        candidate_failure_statuses: tuple[str, ...] = (
+            "compile_failed",
+            "candidate_failed",
+            "numerical_failed",
+        ),
+        keep_workdir: bool = False,
+    ) -> None:
+        self._processes: dict[str, subprocess.Popen[Any]] = {}
+        self._log_handles: dict[str, tuple[IO[bytes], IO[bytes]]] = {}
         self._stopped: set[str] = set()
+        self.candidate_failure_statuses = frozenset(candidate_failure_statuses)
+        self.keep_workdir = keep_workdir
+
+    def _close_logs(self, attempt_id: str) -> None:
+        handles = self._log_handles.pop(attempt_id, None)
+        if handles is None:
+            return
+        for fh in handles:
+            try:
+                if not fh.closed:
+                    fh.close()
+            except OSError:
+                pass
+
+    def _cleanup_workdir(self, workdir: str | None) -> None:
+        if not self.keep_workdir and workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
 
     def start(
         self,
@@ -431,6 +459,8 @@ class LocalSubprocessBackend(ExecutionBackend):
         workdir = tempfile.mkdtemp(prefix=f"kernellab-{job_id}-")
         input_path = Path(workdir) / "inputs.json"
         output_path = Path(workdir) / "output.json"
+        stdout_path = Path(workdir) / "stdout.log"
+        stderr_path = Path(workdir) / "stderr.log"
         input_path.write_text(
             json.dumps({**inputs, "attempt_id": attempt_id}, ensure_ascii=False),
             encoding="utf-8",
@@ -461,15 +491,24 @@ class LocalSubprocessBackend(ExecutionBackend):
         if "env" in inputs and isinstance(inputs["env"], dict):
             env.update({str(k): str(v) for k, v in inputs["env"].items()})
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
+        stdout_fh = stdout_path.open("wb")
+        stderr_fh = stderr_path.open("wb")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=workdir,
+                stdout=stdout_fh,
+                stderr=stderr_fh,
+                env=env,
+                start_new_session=True,
+            )
+        except Exception:
+            stdout_fh.close()
+            stderr_fh.close()
+            self._cleanup_workdir(workdir)
+            raise
         self._processes[attempt_id] = proc
+        self._log_handles[attempt_id] = (stdout_fh, stderr_fh)
         return JobHandle(
             job_id=job_id,
             attempt_id=attempt_id,
@@ -488,8 +527,18 @@ class LocalSubprocessBackend(ExecutionBackend):
             pid=proc.pid,
             pgid=os.getpgid(proc.pid),
             workdir=workdir,
-            metadata={"output_path": str(output_path), "timeout_s": timeout_s},
+            metadata={
+                "output_path": str(output_path),
+                "stderr_path": str(stderr_path),
+                "timeout_s": timeout_s,
+            },
         )
+
+    def _read_stderr_bytes(self, handle: JobHandle) -> bytes:
+        stderr_path = handle.metadata.get("stderr_path")
+        if stderr_path and Path(stderr_path).exists():
+            return Path(stderr_path).read_bytes()
+        return b""
 
     def wait(self, handle: JobHandle, clock: Clock) -> RawOutcome:
         proc = self._processes.get(handle.attempt_id)
@@ -504,7 +553,7 @@ class LocalSubprocessBackend(ExecutionBackend):
             )
         timeout_s = float(handle.metadata.get("timeout_s", BudgetConfig.default_job_timeout_s))
         try:
-            stdout_b, stderr_b = proc.communicate(timeout=timeout_s)
+            proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             receipt = self.stop(handle, "timeout", clock)
             return RawOutcome(
@@ -516,8 +565,11 @@ class LocalSubprocessBackend(ExecutionBackend):
                 error="subprocess timed out",
             )
 
+        self._close_logs(handle.attempt_id)
         dur = max(0.0, clock.now() - handle.started_at)
         if handle.attempt_id in self._stopped:
+            self._processes.pop(handle.attempt_id, None)
+            self._cleanup_workdir(handle.workdir)
             return RawOutcome(
                 job_id=handle.job_id,
                 attempt_id=handle.attempt_id,
@@ -527,6 +579,7 @@ class LocalSubprocessBackend(ExecutionBackend):
                 error="cancelled",
             )
 
+        stderr_b = self._read_stderr_bytes(handle)
         return self._read_process_result(handle, proc.returncode, stderr_b, dur)
 
     def _read_process_result(
@@ -543,13 +596,15 @@ class LocalSubprocessBackend(ExecutionBackend):
         elif handle.kind in (
             JobKind.BENCHMARK_BLOCK.value, JobKind.PROBE.value,
             JobKind.ABBA_RETEST.value, JobKind.FINAL_EVAL.value,
-        ) and failure in ("compile_failed", "candidate_failed", "numerical_failed"):
+        ) and failure in self.candidate_failure_statuses:
             status = failure
             error = payload.get("error")
         else:
             status = "completed"
             error = None
         self._processes.pop(handle.attempt_id, None)
+        self._close_logs(handle.attempt_id)
+        self._cleanup_workdir(handle.workdir)
         return RawOutcome(
             job_id=handle.job_id,
             attempt_id=handle.attempt_id,
@@ -565,6 +620,8 @@ class LocalSubprocessBackend(ExecutionBackend):
         self._stopped.add(handle.attempt_id)
         proc = self._processes.get(handle.attempt_id)
         if proc is None or proc.poll() is not None:
+            self._close_logs(handle.attempt_id)
+            self._cleanup_workdir(handle.workdir)
             return CleanupReceipt(
                 job_id=handle.job_id,
                 attempt_id=handle.attempt_id,
@@ -585,9 +642,9 @@ class LocalSubprocessBackend(ExecutionBackend):
         except ProcessLookupError:
             pass
         released = proc.poll() is not None
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None and not stream.closed:
-                stream.close()
+        self._close_logs(handle.attempt_id)
+        if released:
+            self._cleanup_workdir(handle.workdir)
         return CleanupReceipt(
             job_id=handle.job_id,
             attempt_id=handle.attempt_id,
@@ -599,7 +656,7 @@ class LocalSubprocessBackend(ExecutionBackend):
     async def async_wait(
         self, handle: JobHandle, clock: Clock, poll_interval_s: float = 0.01
     ) -> RawOutcome:
-        """Non-blocking async wait with timeout watchdog & group kill."""
+        """Non-blocking async wait with timeout watchdog & off-thread group kill."""
         proc = self._processes.get(handle.attempt_id)
         if proc is None:
             return RawOutcome(
@@ -614,7 +671,7 @@ class LocalSubprocessBackend(ExecutionBackend):
         deadline = handle.started_at + timeout_s
         while proc.poll() is None:
             if clock.now() >= deadline:
-                receipt = self.stop(handle, "timeout", clock)
+                receipt = await asyncio.to_thread(self.stop, handle, "timeout", clock)
                 return RawOutcome(
                     job_id=handle.job_id,
                     attempt_id=handle.attempt_id,
@@ -625,9 +682,11 @@ class LocalSubprocessBackend(ExecutionBackend):
                 )
             await asyncio.sleep(poll_interval_s)
 
-        stdout_b, stderr_b = proc.communicate()
+        self._close_logs(handle.attempt_id)
         dur = max(0.0, clock.now() - handle.started_at)
         if handle.attempt_id in self._stopped:
+            self._processes.pop(handle.attempt_id, None)
+            self._cleanup_workdir(handle.workdir)
             return RawOutcome(
                 job_id=handle.job_id,
                 attempt_id=handle.attempt_id,
@@ -637,6 +696,7 @@ class LocalSubprocessBackend(ExecutionBackend):
                 error="cancelled",
             )
 
+        stderr_b = self._read_stderr_bytes(handle)
         return self._read_process_result(handle, proc.returncode, stderr_b, dur)
 
 
@@ -654,20 +714,40 @@ class RealSingleGpuBackend(LocalSubprocessBackend):
         self,
         gpu_index: int = 0,
         enable_gpu_probe: bool = True,
-        nvidia_smi_cmd: tuple[str, ...] = (
-            "nvidia-smi",
-            "--query-compute-apps=pid",
-            "--format=csv,noheader,nounits",
-        ),
+        nvidia_smi_cmd: tuple[str, ...] | None = None,
         eval_cmd_template: list[str] | None = None,
         ncu_cmd_template: list[str] | None = None,
+        ncu_parse_cmd_template: list[str] | None = None,
+        task_pack_ref: str | None = None,
+        hardware_pack_ref: str | None = None,
+        candidate_failure_statuses: tuple[str, ...] = (
+            "compile_failed",
+            "candidate_failed",
+            "numerical_failed",
+        ),
+        keep_workdir: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            candidate_failure_statuses=candidate_failure_statuses,
+            keep_workdir=keep_workdir,
+        )
         self.gpu_index = gpu_index
         self.enable_gpu_probe = enable_gpu_probe
-        self.nvidia_smi_cmd = list(nvidia_smi_cmd)
+        if nvidia_smi_cmd is not None:
+            self.nvidia_smi_cmd = list(nvidia_smi_cmd)
+        else:
+            self.nvidia_smi_cmd = [
+                "nvidia-smi",
+                "-i",
+                str(gpu_index),
+                "--query-compute-apps=pid",
+                "--format=csv,noheader,nounits",
+            ]
         self.eval_cmd_template = eval_cmd_template
         self.ncu_cmd_template = ncu_cmd_template
+        self.ncu_parse_cmd_template = ncu_parse_cmd_template
+        self.task_pack_ref = task_pack_ref
+        self.hardware_pack_ref = hardware_pack_ref
 
     def query_active_gpu_pids(self) -> tuple[bool, set[int]]:
         """Query active compute PIDs on the target GPU via nvidia-smi (safe on non-GPU hosts)."""
@@ -711,11 +791,31 @@ class RealSingleGpuBackend(LocalSubprocessBackend):
         if resource == "gpu":
             env["CUDA_VISIBLE_DEVICES"] = str(self.gpu_index)
         enriched["env"] = env
+        if self.task_pack_ref and "task_pack" not in enriched:
+            enriched["task_pack"] = self.task_pack_ref
+        if self.hardware_pack_ref and "hardware_pack" not in enriched:
+            enriched["hardware_pack"] = self.hardware_pack_ref
 
         if kind == JobKind.NCU_PARSE.value and "command" not in enriched:
+            parse_tmpl = self.ncu_parse_cmd_template or self.eval_cmd_template or [
+                sys.executable,
+                "-m",
+                "kernel_agent_v1.gpu_runner",
+                "--inputs",
+                "inputs.json",
+                "--output",
+                "output.json",
+            ]
             enriched["command"] = [
-                sys.executable, "-m", "kernel_agent_v1.gdn_gpu_runner",
-                "--inputs", "inputs.json", "--output", "output.json",
+                tok.format(
+                    package_dir=package.root_dir if package else "",
+                    entrypoint=package.manifest.entrypoint if package else "",
+                    block_id=inputs.get("block_id", ""),
+                    version_id=inputs.get("version_id", ""),
+                    artifact_id=inputs.get("artifact_id", ""),
+                    gpu_index=self.gpu_index,
+                )
+                for tok in parse_tmpl
             ]
 
         if "command" not in enriched:

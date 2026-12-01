@@ -18,6 +18,5 @@ include = ["kernel_agent_v1*"]
 
 [tool.setuptools.package-data]
 kernel_agent_v1 = [
-    "assets/**/*",
     "packs/**/*",
 ]

@@ -46,6 +46,15 @@ class Controller:
         self.clock = clock
         self.duration_model = duration_model or DurationModel()
         self.scheduler = DynamicScheduler(config=self.config, duration_model=self.duration_model)
+        self._benchmark_block_ids: tuple[str, ...] = tuple(
+            f"W{i + 1}" for i in range(max(1, int(self.config.num_benchmark_blocks)))
+        )
+        self._final_block_ids: tuple[str, ...] = tuple(
+            f"F{i + 1}" for i in range(max(1, int(self.config.final_eval_blocks)))
+        )
+        self._candidate_failure_statuses: frozenset[str] = frozenset(
+            self.config.candidate_failure_statuses
+        )
 
         self.state_seq: int = 0
         self.processed_event_ids: set[str] = set()
@@ -503,9 +512,7 @@ class Controller:
             return
 
         if event.status in (
-            "compile_failed",
-            "candidate_failed",
-            "numerical_failed",
+            *self._candidate_failure_statuses,
             "infra_failed",
             "timed_out",
             "cancelled",
@@ -641,7 +648,9 @@ class Controller:
             v.retest_required = True
             v.retest_status = "scheduled"
             incumbent_version_id = x.get("expected_incumbent_id", "V0")
-            incumbent_artifact_id = x.get("expected_incumbent_artifact_id", "fla-baseline")
+            incumbent_artifact_id = x.get(
+                "expected_incumbent_artifact_id", self.config.baseline_artifact_id
+            )
             abba_tid = self._next_task_id(f"abba-{v.version_id}")
             self.tasks[abba_tid] = TaskSpec(
                 task_id=abba_tid,
@@ -800,7 +809,9 @@ class Controller:
             else 0.0
         )
         min_version_need = (
-            len(BLOCK_IDS) * b.reserve_required_block_s + b.reserve_retest_s + final_reserve
+            len(self._benchmark_block_ids) * b.reserve_required_block_s
+            + b.reserve_retest_s
+            + final_reserve
         )
         if gpu_rem < min_version_need or wall_rem < min_version_need or model_rem <= 0:
             self.freeze_admissions("budget_near_exhaustion")
@@ -880,12 +891,12 @@ class Controller:
             admitted_at=now,
             deadline_at=now + b.version_deadline_s,
             diag_budget_s=b.version_diag_budget_s,
-            required_blocks=list(BLOCK_IDS),
+            required_blocks=list(self._benchmark_block_ids),
         )
         self.active_version = v
 
-        # Materialize the 4 required benchmark block GPU tasks for Vn
-        for block_id in BLOCK_IDS:
+        # Materialize the required benchmark block GPU tasks for Vn
+        for block_id in self._benchmark_block_ids:
             tid = self._next_task_id(f"bench-{vid}-{block_id}")
             self.tasks[tid] = TaskSpec(
                 task_id=tid,
@@ -966,7 +977,7 @@ class Controller:
         self.store.append_lifecycle({
             "event": "final_eval_scheduled", "timestamp": self.clock.now_iso(),
             "version_id": self.global_best_version_id, "artifact_id": self.global_best_artifact_id,
-            "last_admitted_version": self.version_seq, "blocks": FINAL_BLOCK_IDS,
+            "last_admitted_version": self.version_seq, "blocks": list(self._final_block_ids),
         })
         package_id = self._benchmark_package_id(
             self.global_best_version_id, self.global_best_artifact_id
@@ -975,7 +986,7 @@ class Controller:
         timeout_s = budgets.final_eval_job_timeout_s or budgets.default_job_timeout_s
         now = self.clock.now()
         created: list[TaskSpec] = []
-        for fb in FINAL_BLOCK_IDS:
+        for fb in self._final_block_ids:
             tid = self._next_task_id(f"final-{self.global_best_version_id}-{fb}")
             spec = TaskSpec(
                 task_id=tid,

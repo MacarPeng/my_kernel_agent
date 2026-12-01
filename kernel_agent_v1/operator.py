@@ -44,12 +44,18 @@ class Operator:
         evaluator: TrustedEvaluator,
         store: RunStore,
         clock: Clock,
+        candidate_failure_statuses: tuple[str, ...] = (
+            "compile_failed",
+            "candidate_failed",
+            "numerical_failed",
+        ),
     ) -> None:
         self.run_id = run_id
         self.backend = backend
         self.evaluator = evaluator
         self.store = store
         self.clock = clock
+        self.candidate_failure_statuses = frozenset(candidate_failure_statuses)
         self._job_seq = 0
         self._evt_seq = 0
         self._receipt_seq = 0
@@ -286,7 +292,7 @@ class Operator:
         receipt_id: str,
         res: OperatorDispatchResult,
     ) -> OperatorDispatchResult:
-        candidate_failed = outcome.status in ("compile_failed", "candidate_failed", "numerical_failed")
+        candidate_failed = outcome.status in self.candidate_failure_statuses
         if candidate_failed or outcome.status in ("infra_failed", "timed_out", "cancelled"):
             res.scheduling_events.append(
                 self._emit_gpu_or_cpu_header(
@@ -376,8 +382,9 @@ class Operator:
                 and set(self._version_blocks[vkey].keys()) == expected_blocks
             ):
                 self._complete_sent_versions.add(vkey)
+                completed_blocks = self._version_blocks.pop(vkey, {})
                 agg = self.evaluator.aggregate_complete(
-                    block_payloads=self._version_blocks[vkey],
+                    block_payloads=completed_blocks,
                     expected_version_id=handle.version_id,
                     expected_artifact_id=handle.artifact_id,
                 )
@@ -396,7 +403,7 @@ class Operator:
                     "valid": agg.valid,
                     "issues": agg.issues,
                     "block_receipts": agg.block_receipts,
-                    "blocks": self._version_blocks[vkey],
+                    "blocks": completed_blocks,
                 }
                 # Direct evidence delivery to Judge
                 res.deliveries.append(

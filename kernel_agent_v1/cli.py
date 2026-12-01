@@ -17,9 +17,10 @@ from urllib.error import HTTPError
 
 from kernel_agent_v1.async_runtime import AsyncKernelLabRunner, AsyncRunnerHooks
 from kernel_agent_v1.backends import RealSingleGpuBackend, SimulatedExecutionBackend
-from kernel_agent_v1.campaign import RouteCampaign
+from kernel_agent_v1.campaign import CandidateRequest, RouteCampaign
 from kernel_agent_v1.clock import RealClock, SimClock
 from kernel_agent_v1.closed_loop_tester import ClosedLoopTester
+from kernel_agent_v1.context_manager import ContextArchive
 from kernel_agent_v1.dual_research import DualResearch
 from kernel_agent_v1.evaluator import FINAL_BLOCK_IDS, TrustedEvaluator
 from kernel_agent_v1.experiments import format_comparison_report, run_three_way_comparison
@@ -66,7 +67,9 @@ class _AuditedLLMClient(LLMClient):
 
     async def complete(self, messages, *, json_mode=True):
         store, clock = self.runtime.store, self.runtime.clock
-        for attempt in range(1, 4):
+        # Avoid double-retrying when inner client handles transient retries natively.
+        max_attempts = 1 if getattr(self.client, "handles_transient_retries", False) else 3
+        for attempt in range(1, max_attempts + 1):
             self.sequence += 1
             call_id = f"llm-{self.sequence:05d}"
             # HTTP credentials never pass through this interface.
@@ -84,7 +87,7 @@ class _AuditedLLMClient(LLMClient):
                     exc.code == 429 or 500 <= exc.code < 600
                     if isinstance(exc, HTTPError) else isinstance(exc, OSError)
                 )
-                if not transient or attempt == 3:
+                if not transient or attempt == max_attempts:
                     raise
                 await asyncio.sleep(2 ** attempt)
             else:
@@ -126,9 +129,12 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
     if args.gpu_budget_s is not None:
         budgets.total_gpu_budget_s = args.gpu_budget_s
 
-    task_pack = resolve_task_pack(args.task)
+    extra_roots = [Path(args.packs_dir)] if getattr(args, "packs_dir", None) else None
+    task_pack = resolve_task_pack(args.task, extra_roots=extra_roots)
     hw_spec_arg = args.hardware or args.gpu
-    hardware_pack = resolve_hardware_pack(hw_spec_arg, fallback_generic=True)
+    hardware_pack = resolve_hardware_pack(
+        hw_spec_arg, extra_roots=extra_roots, fallback_generic=True
+    )
     gpu_name = hardware_pack.gpu_name if args.hardware else args.gpu
 
     timing_baseline = args.timing_baseline or task_pack.spec.evaluation.default_timing_baseline
@@ -150,6 +156,8 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         toolchain=hardware_pack.default_toolchain,
         protocol_name=task_pack.spec.protocol_name,
         num_benchmark_blocks=task_pack.spec.evaluation.num_blocks,
+        baseline_artifact_id=task_pack.spec.evaluation.baseline_artifact_id,
+        candidate_failure_statuses=task_pack.spec.evaluation.candidate_failure_statuses,
         scheduler_mode=args.scheduler,
         max_versions=args.max_versions,
         finalize_when_admission_frozen=route_campaign,
@@ -163,15 +171,39 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
     )
     if args.backend == "real-gpu":
         clock = RealClock()
+        hw_ref = str(hardware_pack.source_dir) if hardware_pack.source_dir else hardware_pack.pack_id
         backend = RealSingleGpuBackend(
             gpu_index=args.gpu_index,
             enable_gpu_probe=True,
             eval_cmd_template=task_pack.eval_cmd_template(sys.executable),
             ncu_cmd_template=task_pack.ncu_cmd_template(sys.executable),
+            ncu_parse_cmd_template=task_pack.ncu_parse_cmd_template(sys.executable),
+            task_pack_ref=str(task_pack.source_dir),
+            hardware_pack_ref=hw_ref,
+            candidate_failure_statuses=task_pack.spec.evaluation.candidate_failure_statuses,
         )
     else:
         clock = SimClock()
         backend = SimulatedExecutionBackend(evaluator)
+
+    rt_ref: list[KernelLabRuntime] = []
+
+    def _real_gpu_extra_inputs(task):
+        rt_cur = rt_ref[0]
+        extra: dict[str, Any] = {}
+        pkg = rt_cur.packages_by_id.get(task.package_id) if task.package_id else None
+        if pkg is not None:
+            candidate_path = Path(pkg.root_dir) / pkg.manifest.entrypoint
+            extra["candidate_path"] = str(candidate_path.resolve())
+        inc_pkg = rt_cur.packages_by_id.get(task.metadata.get("incumbent_package_id"))
+        if inc_pkg is not None:
+            incumbent_path = Path(inc_pkg.root_dir) / inc_pkg.manifest.entrypoint
+            extra["incumbent_path"] = str(incumbent_path.resolve())
+        extra["device_id"] = evaluator.device_id
+        extra["timing_baseline"] = timing_baseline
+        if args.smoke_cases > 0:
+            extra["max_cases"] = args.smoke_cases
+        return extra
 
     rt = KernelLabRuntime(
         run_dir=run_dir,
@@ -181,7 +213,9 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         hardware_pack=hardware_pack,
         task_pack=task_pack,
         use_measured_baselines=args.backend == "real-gpu",
+        extra_inputs_provider=_real_gpu_extra_inputs if args.backend == "real-gpu" else None,
     )
+    rt_ref.append(rt)
     rt.store.write_json("run_config", {
         "args": vars(args),
         "runtime_config": asdict(cfg),
@@ -232,45 +266,32 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         return 2
     known_sources = {tuple(sorted(seed_pkg.manifest.file_digests.items()))}
 
-    # Inject candidate_path (and incumbent_path for ABBA) into RealSingleGpuBackend inputs
-    if args.backend == "real-gpu":
-        orig_dispatch = rt.dispatch_gpu_if_ready
-
-        def _dispatch_with_paths(extra_inputs_fn=None):
-            def _extra(task):
-                extra = extra_inputs_fn(task) if extra_inputs_fn else {}
-                pkg = rt.packages_by_id.get(task.package_id) if task.package_id else None
-                if pkg is not None:
-                    candidate_path = Path(pkg.root_dir) / pkg.manifest.entrypoint
-                    extra["candidate_path"] = str(candidate_path.resolve())
-                inc_pkg = rt.packages_by_id.get(task.metadata.get("incumbent_package_id"))
-                if inc_pkg is not None:
-                    incumbent_path = Path(inc_pkg.root_dir) / inc_pkg.manifest.entrypoint
-                    extra["incumbent_path"] = str(incumbent_path.resolve())
-                extra["device_id"] = evaluator.device_id
-                extra["timing_baseline"] = timing_baseline
-                if args.smoke_cases > 0:
-                    extra["max_cases"] = args.smoke_cases
-                return extra
-
-            return orig_dispatch(extra_inputs_fn=_extra)
-
-        rt.dispatch_gpu_if_ready = _dispatch_with_paths  # type: ignore[method-assign]
-
     rounds_remaining = [int(args.max_rounds)]
-    llm_client = DeepSeekClient(
-        DeepSeekConfig(
-            model=args.deepseek_model,
-            live_enabled=bool(args.deepseek_live),
-        )
-    )
+    llm_cfg_kwargs: dict[str, Any] = {
+        "model": args.deepseek_model,
+        "live_enabled": bool(args.deepseek_live),
+    }
+    if getattr(args, "llm_base_url", None):
+        llm_cfg_kwargs["base_url"] = args.llm_base_url
+    if getattr(args, "llm_api_key_env", None):
+        llm_cfg_kwargs["api_key_env"] = args.llm_api_key_env
+    llm_client = DeepSeekClient(DeepSeekConfig(**llm_cfg_kwargs))
     if args.audit_llm or args.max_versions is not None:
         llm_client = _AuditedLLMClient(llm_client, rt)
     res_adapter = DeepSeekResearcherAdapter(
-        llm_client, rt.leader, task_pack=task_pack, hardware_pack=hardware_pack
+        llm_client,
+        rt.leader,
+        task_pack=task_pack,
+        hardware_pack=hardware_pack,
+        run_memory=rt.run_memory,
+        context_archive=rt.context_archive,
     )
     coder_adapter = DeepSeekCoderAdapter(
-        llm_client, rt.coder, task_pack=task_pack, hardware_pack=hardware_pack
+        llm_client,
+        rt.coder,
+        task_pack=task_pack,
+        hardware_pack=hardware_pack,
+        context_archive=rt.context_archive,
     )
 
     dual_research = (
@@ -409,10 +430,21 @@ def _run_end_to_end(args: argparse.Namespace) -> int:
         target = TargetRef(delivery.version_id or "V1", delivery.artifact_id or task_pack.spec.seed_artifact_id)
         await _generate_candidate(root_route, [delivery], target, repair_context, None)
 
+    async def _generate_candidate_request(req: CandidateRequest) -> bool:
+        return await _generate_candidate(
+            req.direction_id,
+            req.deliveries,
+            req.target,
+            req.repair_context,
+            req.parent_files,
+            secondary_parent_files=req.secondary_parent_files,
+            strategic_directive=req.strategic_directive,
+        )
+
     campaign = (
         RouteCampaign(
             rt,
-            _generate_candidate,
+            _generate_candidate_request,
             res_adapter,
             task_pack=task_pack,
             leader_researcher=leader_researcher,
@@ -522,9 +554,15 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="HardwarePack id or local pack directory path (defaults to resolving --gpu).",
     )
+    run_p.add_argument(
+        "--packs-dir",
+        type=str,
+        default=None,
+        help="Optional extra packs root directory containing hardware/ and/or tasks/ subdirectories.",
+    )
     run_p.add_argument("--gpu", type=str, default="NVIDIA-L4")
     run_p.add_argument("--gpu-index", type=int, default=0)
-    run_p.add_argument("--run-id", type=str, default="gdn-l4-run-001")
+    run_p.add_argument("--run-id", type=str, default="kernellab-run-001")
     run_p.add_argument("--run-dir", type=str, default=None)
     run_p.add_argument(
         "--scheduler",
@@ -575,18 +613,78 @@ def main(argv: list[str] | None = None) -> int:
         help="Versions closed between periodic Leader Researcher strategic reviews (default: 3).",
     )
     run_p.add_argument("--deepseek-model", type=str, default="deepseek-flash")
+    run_p.add_argument(
+        "--llm-base-url",
+        type=str,
+        default=None,
+        help="Optional OpenAI-compatible API base URL override.",
+    )
+    run_p.add_argument(
+        "--llm-api-key-env",
+        type=str,
+        default=None,
+        help="Optional environment variable name holding the API key (default: DEEPSEEK_API_KEY).",
+    )
 
-    lp_p = sub.add_parser("list-packs", help="List built-in HardwarePacks and TaskPacks")
+    lp_p = sub.add_parser("list-packs", help="List built-in and custom HardwarePacks and TaskPacks")
+    lp_p.add_argument("--packs-dir", type=str, default=None)
     lp_p.add_argument("--json", action="store_true", dest="as_json")
 
     vp_p = sub.add_parser("validate-pack", help="Validate a HardwarePack or TaskPack directory")
     vp_p.add_argument("kind", choices=("hardware", "task"))
     vp_p.add_argument("path", type=str)
 
+    ic_p = sub.add_parser(
+        "inspect-context",
+        help="Query or retrieve pre-compaction raw context snapshots from a run directory",
+    )
+    ic_p.add_argument("run_dir", type=str, help="Run directory containing context_archive/")
+    ic_p.add_argument("--archive-id", type=str, default=None, help="Fetch exact raw payload by archive_id")
+    ic_p.add_argument("--section", type=str, default=None, help="Optional top-level key when using --archive-id")
+    ic_p.add_argument("--role", type=str, default=None, help="Filter index by role (design|coder|diagnosis|branch_discovery)")
+    ic_p.add_argument("--version", type=str, default=None, help="Filter index by version_id (e.g. V3)")
+    ic_p.add_argument("--direction", type=str, default=None, help="Filter index by direction_id")
+    ic_p.add_argument("--receipt", type=str, default=None, help="Filter index by receipt_id")
+    ic_p.add_argument("--trimmed-only", action="store_true", help="Only list records that hit hard budget trimming")
+    ic_p.add_argument("--json", action="store_true", dest="as_json")
+
     args = parser.parse_args(argv)
+    if args.command == "inspect-context":
+        archive_root = Path(args.run_dir)
+        if (archive_root / "context_archive").exists():
+            archive_root = archive_root / "context_archive"
+        archive = ContextArchive(archive_root)
+        if args.archive_id:
+            try:
+                data = archive.get(args.archive_id, section=args.section)
+            except (KeyError, FileNotFoundError, ValueError) as exc:
+                print(f"[error] {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        entries = archive.list_entries(
+            role=args.role,
+            direction_id=args.direction,
+            version_id=args.version,
+            receipt_id=args.receipt,
+            trimmed_only=args.trimmed_only,
+        )
+        if args.as_json:
+            print(json.dumps(entries, indent=2, ensure_ascii=False))
+        elif not entries:
+            print("No archived context entries matched.")
+        else:
+            for e in entries:
+                print(
+                    f"{e['archive_id']}  role={e['role']}  ver={e.get('version_id')}  "
+                    f"dir={e.get('direction_id')}  {e['raw_chars']}->{e['compacted_chars']}c "
+                    f"(saved {e['saved_chars']}c)  trimmed={e.get('trimmed_steps')}"
+                )
+        return 0
     if args.command == "list-packs":
-        hw_list = [p.to_metadata_dict() for p in list_hardware_packs()]
-        task_list = [p.to_metadata_dict() for p in list_task_packs()]
+        extra_roots = [Path(args.packs_dir)] if args.packs_dir else None
+        hw_list = [p.to_metadata_dict() for p in list_hardware_packs(extra_roots=extra_roots)]
+        task_list = [p.to_metadata_dict() for p in list_task_packs(extra_roots=extra_roots)]
         if args.as_json:
             print(json.dumps({"hardware_packs": hw_list, "task_packs": task_list}, indent=2, ensure_ascii=False))
         else:
@@ -627,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         if args.dual_researcher and not args.deepseek_live:
             run_p.error("--dual-researcher requires --deepseek-live")
+        if args.leader_researcher and (not args.deepseek_live or args.max_versions is None):
+            run_p.error("--leader-researcher requires --deepseek-live and --max-versions")
         if args.max_versions is not None and args.max_versions < 1:
             run_p.error("--max-versions must be at least 1")
         if args.max_versions is not None and args.max_versions > 1 and not args.deepseek_live:

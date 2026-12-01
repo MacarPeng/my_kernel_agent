@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -200,9 +201,15 @@ class DiagnosticRule:
             return None
         if not _compare(actual, self.op, self.value):
             return None
-        explanation = self.explanation_template.format(
-            metric=self.metric, value=actual, threshold=self.value
-        ) if self.explanation_template else f"{self.metric}={actual} triggered {self.op} {self.value}"
+        if self.explanation_template:
+            try:
+                explanation = self.explanation_template.format(
+                    metric=self.metric, value=actual, threshold=self.value
+                )
+            except (KeyError, ValueError, IndexError):
+                explanation = f"{self.metric}={actual} triggered {self.op} {self.value}"
+        else:
+            explanation = f"{self.metric}={actual} triggered {self.op} {self.value}"
         return {
             "rule_id": self.rule_id,
             "bottleneck": self.bottleneck,
@@ -266,6 +273,18 @@ class HardwarePack:
             if hit is not None:
                 matched.append(hit)
         return matched
+
+    @property
+    def l2_flush_bytes(self) -> int:
+        """Recommended buffer size in bytes to flush this GPU's L2 cache cleanly."""
+        l2_mb = self.specs.get("l2_cache_mb")
+        try:
+            mb = float(l2_mb) if l2_mb is not None else 0.0
+        except (TypeError, ValueError):
+            mb = 0.0
+        if mb > 0:
+            return max(32, int(math.ceil(mb * 1.35))) * 1024 * 1024
+        return 64 * 1024 * 1024
 
     def to_metadata_dict(self) -> dict[str, Any]:
         return {
@@ -332,11 +351,30 @@ def validate_hardware_pack(pack_dir: str | Path) -> list[str]:
                         errors.append(f"diagnostic_rules[{idx}] must be an object")
                         continue
                     when = item.get("when") or {}
+                    metric = str(when.get("metric") or item.get("metric") or "").strip()
                     op = str(when.get("op") or item.get("op") or "")
+                    if not metric:
+                        errors.append(f"diagnostic_rules[{idx}] missing non-empty metric")
                     if op not in _SUPPORTED_OPS:
                         errors.append(f"diagnostic_rules[{idx}] unsupported op '{op}'")
+                    raw_val = when.get("value") if "value" in when else item.get("value")
+                    if raw_val is None or isinstance(raw_val, bool):
+                        errors.append(f"diagnostic_rules[{idx}] missing numeric value")
+                    else:
+                        try:
+                            float(raw_val)
+                        except (TypeError, ValueError):
+                            errors.append(f"diagnostic_rules[{idx}] non-numeric value '{raw_val}'")
                     if not item.get("rule_id") or not item.get("bottleneck"):
                         errors.append(f"diagnostic_rules[{idx}] missing rule_id or bottleneck")
+                    tmpl = item.get("explanation_template")
+                    if isinstance(tmpl, str) and tmpl:
+                        try:
+                            tmpl.format(metric=metric or "m", value=0.0, threshold=0.0)
+                        except (KeyError, ValueError, IndexError) as fmt_exc:
+                            errors.append(
+                                f"diagnostic_rules[{idx}] invalid explanation_template: {fmt_exc}"
+                            )
         except Exception as exc:
             errors.append(f"invalid diagnostic_rules.json: {exc}")
 

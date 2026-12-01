@@ -9,6 +9,12 @@ import sys
 from typing import Any, Awaitable, Callable
 from urllib.error import URLError
 
+from kernel_agent_v1.context_manager import (
+    ContextBudget,
+    compact_evidence_payload,
+    compact_wiki_lookup,
+    fit_user_payload,
+)
 from kernel_agent_v1.llm import LLMClient, LLMMessage, LLMResponseFormatError, _complete_json
 from kernel_agent_v1.protocol import Event, EvidenceDelivery, JobKind, ResultKind, TaskStatus, VersionStatus
 from kernel_agent_v1.runtime import KernelLabRuntime
@@ -30,6 +36,7 @@ class DualResearch:
         self.request_keys: set[tuple[str, ...]] = set()
         self.requests: dict[str, dict[str, Any]] = {}
         self.ready: dict[str, asyncio.Event] = {}
+        self.context_budget = ContextBudget()
 
     async def diagnose(self, runtime: KernelLabRuntime, delivery: EvidenceDelivery) -> None:
         wiki = runtime.wiki
@@ -75,24 +82,59 @@ class DualResearch:
                 if isinstance(obs_metrics.get("counters"), dict):
                     flat_metrics.update(obs_metrics["counters"])
                 matched_rules = matcher(flat_metrics)
-            payload = {
-                "wiki_lookup": lookup.to_dict(),
+            hw_pack = getattr(runtime, "hardware_pack", None)
+            raw_lookup = lookup.to_dict()
+            raw_prior = [
+                runtime.store.read_evidence(entry["receipt_id"])
+                for entry in diagnostics[-4:]
+            ]
+            raw_payload: dict[str, Any] = {
+                "wiki_lookup": raw_lookup,
                 "measurement": measurement,
                 "evidence": delivery.payload,
                 "related_measurements": related,
+                "prior_diagnostic_evidence": raw_prior,
+                "now_s": runtime.clock.now(),
+                "version_deadline_s": deadline,
+                "available_diagnostics": kinds if deadline is not None else [],
+            }
+            payload: dict[str, Any] = {
+                "wiki_lookup": compact_wiki_lookup(
+                    raw_lookup,
+                    budget=self.context_budget,
+                    strip_hardware_spec=hw_pack is not None,
+                ),
+                "measurement": measurement,
+                "evidence": compact_evidence_payload(delivery.payload, self.context_budget),
+                "related_measurements": related[-8:],
                 "prior_diagnostic_evidence": [
-                    runtime.store.read_evidence(entry["receipt_id"])
-                    for entry in diagnostics[-4:]
+                    compact_evidence_payload(item, self.context_budget)
+                    for item in raw_prior[-3:]
                 ],
                 "now_s": runtime.clock.now(),
                 "version_deadline_s": deadline,
                 "available_diagnostics": kinds if deadline is not None else [],
             }
-            hw_pack = getattr(runtime, "hardware_pack", None)
             if hw_pack is not None:
-                payload["hardware_spec"] = hw_pack.prompt_summary()
+                hs = hw_pack.prompt_summary()
+                raw_payload["hardware_spec"] = hs
+                payload["hardware_spec"] = hs
             if matched_rules:
+                raw_payload["matched_diagnostic_rules"] = matched_rules
                 payload["matched_diagnostic_rules"] = matched_rules
+            payload = fit_user_payload(payload, self.context_budget)
+            ctx_archive = getattr(runtime, "context_archive", None)
+            if ctx_archive is not None:
+                ref = ctx_archive.record_if_compacted(
+                    role="diagnosis",
+                    raw_payload=raw_payload,
+                    compacted_payload=payload,
+                    direction_id=delivery.direction_id,
+                    version_id=delivery.version_id,
+                    artifact_id=delivery.artifact_id,
+                )
+                if ref is not None:
+                    payload["_context_archive_ref"] = ref
             try:
                 parsed, usage = await _complete_json(self.client, [
                     LLMMessage("system", (
@@ -236,8 +278,7 @@ class DualResearch:
             lineage[version_id] = parent.artifact_id
         return [
             row for row in self.runtime.wiki.diagnoses.values()
-            if row["direction_id"] == delivery.direction_id
-            and row["version_id"] in lineage
+            if row["version_id"] in lineage
             and lineage[row["version_id"]] == row["artifact_id"]
         ]
 

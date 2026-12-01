@@ -1,79 +1,175 @@
-# KernelLab V1 单卡异步优化系统
+# KernelLab V1 (`my_kernel_agent`)
 
-基于 [设计规格](./design_20261118/IMPLEMENTATION_PLAN.md) 与 [整体架构](./design_20261118/ARCHITECTURE.png) 实现的 KernelLab V1 单卡异步优化运行时。
+面向单卡环境的**可插拔异步 GPU 算子优化系统**。支持通过目录式 `HardwarePack` + `TaskPack` 零代码接入新硬件与新算子任务，并内置异步分块调度、NCU 诊断、Regime Pareto 组合搜索与上下文裁剪归档。
 
-## 架构与模块映射
+---
 
-| 模块 | 对应角色 / 职责 |
-|---|---|
-| `kernel_agent_v1/protocol.py` | 统一调度消息头（禁止正文进入 Controller）、指令、不可变代码包清单、任务、版本与预算结构 |
-| `kernel_agent_v1/store.py` | 追加写事件日志（`events.jsonl`）、原子状态快照、调度决策解释日志与证据落盘 |
-| `kernel_agent_v1/duration.py` | 分组耗时统计（中位数典型估计、P90 偏慢敏感性检查、超时下界截尾处理） |
-| `kernel_agent_v1/wiki.py` | `KernelWiki`：硬件知识插件与实验路线树（3 轮无明显进步自动暂停、失败/修复独立计数） |
-| `kernel_agent_v1/leader.py` | `Leader` 与 `Researcher`：强制每轮首查 Wiki 凭据、假设与等待声明、跨路线优先级管理 |
-| `kernel_agent_v1/coder.py` | `Coder`：指令约束检查（越界改动与凭据校验）、SHA-256 不可变代码包封存与完整性校验 |
-| `kernel_agent_v1/evaluator.py` | 可信 `gdn-unified-v2` 评测协议：100 固定 UUID、4×25 分块、几何平均加速比、ABBA 复测与三块终评 |
-| `kernel_agent_v1/operator.py` | `Operator`：`start`/`wait`/`stop` 统一接口、单卡独占租约与清理确认、CPU/GPU 拆分、双通道投递 |
-| `kernel_agent_v1/judge.py` | `Judge`：完整评测核验、条件 ABBA 触发与提交时 incumbent 校验、终评验证等级判定 |
-| `kernel_agent_v1/controller.py` | `Controller`：唯一状态/租约/版本号/`VERSION_CLOSED` 写入方，按间隔/边界批量落盘快照与恢复 |
-| `kernel_agent_v1/scheduler.py` | `DynamicScheduler`：先筛选再窗口 `H` 成员活跃秒数打分、P90 敏感性回退与解释日志 |
-| `kernel_agent_v1/backends.py` | 可插拔后端：`SimulatedExecutionBackend`、`LocalSubprocessBackend`（含非阻塞异步等待）与 `RealSingleGpuBackend`（`CUDA_VISIBLE_DEVICES` / `nvidia-smi` / NCU CSV 解析） |
-| `kernel_agent_v1/async_runtime.py` | `AsyncKernelLabRunner`：基于 `asyncio` 的真实并发事件循环，重叠 GPU 子进程、CPU 解析与模型研究/编码 |
-| `kernel_agent_v1/llm.py` | DeepSeek LLM 接入接口（默认离线安全占位，含 `DeepSeekClient`、`ScriptedDeepSeekClient` 与 Researcher/Coder 适配器） |
-| `kernel_agent_v1/runtime.py` | `KernelLabRuntime`：串联五角色与事件循环，统计首份可行动证据、成员/GPU 重叠与吞吐指标 |
-| `kernel_agent_v1/closed_loop_tester.py` | `ClosedLoopTester`：无卡闭环验证器，支持纯模拟与真实子进程执行并自动核验 10 项闭环不变量 |
-| `kernel_agent_v1/gdn_task.py` | 复用适配自 `KernelLabPanel_20261018` 的官方 GDN Prefill 100 固定 UUID、分层 `W1..W4` 分块与 ABI/AST 校验 |
-| `kernel_agent_v1/gdn_gpu_runner.py` | 真实单卡（Colab L4 / Ada / Ampere / Hopper）GDN 评测、ABBA、终评与 `ncu --csv` 采集执行入口 |
-| `kernel_agent_v1/experiments.py` | `whole_round` / `chunked_fcfs` / `chunked_dynamic` 同协议三路基线对照 |
+## 1. 安装与环境
 
-## 运行验证
-
-运行完整单元测试与第 9 节最小验收清单测试：
+仅依赖 Python `>=3.9` 标准库（真卡评测时需安装对应 CUDA 环境的 `torch` / `triton`）：
 
 ```bash
-python3 -m unittest discover -s tests -v
+git clone https://github.com/MacarPeng/my_kernel_agent.git
+cd my_kernel_agent
+pip install -e . --no-deps
 ```
 
-运行无卡完整闭环测试器（支持虚拟时钟 `sim` 和真实子进程隔离执行 `subprocess`）：
+安装后可直接用 `kernel-agent-v1` 或 `python3 -m kernel_agent_v1.cli` 运行。
+
+---
+
+## 2. 快速上手
+
+### 2.1 查看与校验内置插件包
 
 ```bash
+# 列出内置（或自定义 --packs-dir）硬件包与任务包
+python3 -m kernel_agent_v1.cli list-packs
+
+# 校验自定义硬件包 / 任务包目录格式
+python3 -m kernel_agent_v1.cli validate-pack hardware /path/to/my_hw_pack
+python3 -m kernel_agent_v1.cli validate-pack task /path/to/my_task_pack
+```
+
+当前内置包：
+- **HardwarePack**：`nvidia-l4-sm89`、`nvidia-rtx6000-ada-sm89`（L40S）、`nvidia-a100-sm80`、`nvidia-h100-sm90`
+- **TaskPack**：`gdn-prefill`（GDN Prefill 100 workloads）、`atrex-gdn-state`（Atrex-Bench 25 shapes）
+
+### 2.2 无卡模拟与闭环自测
+
+```bash
+# 运行完整单元测试
+python3 -m unittest discover -s tests -v
+
+# 无卡全链路闭环验证（纯模拟 / 真实子进程）
 python3 -m kernel_agent_v1.cli closed-loop --backend sim
 python3 -m kernel_agent_v1.cli closed-loop --backend subprocess
-```
 
-运行三路调度基线对比报告：
-
-```bash
+# 三路调度基线对比（whole_round vs chunked_fcfs vs chunked_dynamic）
 python3 -m kernel_agent_v1.cli compare
-python3 -m kernel_agent_v1.cli compare --json
+
+# 无卡模拟干跑指定任务与硬件
+python3 -m kernel_agent_v1.cli run --backend sim --task atrex-gdn-state --hardware nvidia-l4-sm89
 ```
 
-在 Colab L4 上运行真实单卡 GDN 闭环（先安装冻结 FLA `v0.5.2` 基线，再用种子 kernel 冒烟或加 `--deepseek-live` 接入 DeepSeek）：
+### 2.3 真卡运行与自主优化
 
 ```bash
-# 0) 安装冻结 FLA v0.5.2 测速基线（加 --no-deps 避免覆盖 Colab 自带的 torch/triton）
-pip install --no-deps git+https://github.com/fla-org/flash-linear-attention.git@9c8e42e762fce087c27b673af4922795d9edb85e
+# 1) 真卡冒烟（仅跑种子 kernel 验证 CUDA Event 计时与正确性）
+python3 -m kernel_agent_v1.cli run \
+  --backend real-gpu \
+  --task atrex-gdn-state \
+  --hardware nvidia-l4-sm89 \
+  --run-dir ./runs/smoke1 \
+  --smoke-cases 4
 
-# 1) 无卡模拟干跑（使用官方 100 GDN UUID + 分层 W1..W4）
-python3 -m kernel_agent_v1.cli run --backend sim --gpu NVIDIA-L4
-
-# 2) Colab L4 真卡冒烟（种子 kernel 跑通真实 CUDA Event 测速）
-python3 -m kernel_agent_v1.cli run --backend real-gpu --gpu NVIDIA-L4 --run-dir /content/drive/MyDrive/kernellab_runs/smoke1 --smoke-cases 4
-
-# 3) Colab L4 真卡 + DeepSeek 自主优化（需先设置 DEEPSEEK_API_KEY）
+# 2) 真卡 + DeepSeek 多路线长实验（启用双研究员 NCU 诊断 + Leader 战略协调）
 export DEEPSEEK_API_KEY="sk-..."
-python3 -m kernel_agent_v1.cli run --backend real-gpu --gpu NVIDIA-L4 --run-dir /content/drive/MyDrive/kernellab_runs/run1 --deepseek-live --max-rounds 4
+python3 -m kernel_agent_v1.cli run \
+  --backend real-gpu \
+  --task atrex-gdn-state \
+  --hardware nvidia-l4-sm89 \
+  --run-dir ./runs/l4_campaign \
+  --deepseek-live \
+  --deepseek-model deepseek-flash \
+  --dual-researcher \
+  --leader-researcher \
+  --max-versions 50
 ```
 
-实卡运行时，普通任务默认超时为 1800 秒，单次诊断上限为 450 秒，并受诊断有效期约束。`--abba-retest-timeout-s` 默认 18000 秒，`--final-eval-timeout-s` 默认每个终评块 36000 秒。默认整轮墙钟和 GPU 调度预算会计入 ABBA 和三块终评的预留时间。手动指定的超时和整轮预算均按传入的秒数生效。
+> 若运行 `gdn-prefill` 且使用默认 `fla` 测速基线，请先安装冻结版 FLA：`pip install --no-deps git+https://github.com/fla-org/flash-linear-attention.git@9c8e42e762fce087c27b673af4922795d9edb85e`；或传 `--timing-baseline reference` 改用纯参考实现基线。
 
+### 2.4 常用可选参数
 
-### V500 长实验
+- **切换自定义 OpenAI-compatible 接口**：`--llm-base-url https://... --llm-api-key-env MY_API_KEY --deepseek-model <model>`
+- **自定义预算与超时**：`--wall-budget-s`、`--gpu-budget-s`、`--abba-retest-timeout-s`、`--final-eval-timeout-s`
+- **外部插件目录**：`--packs-dir /path/to/my_packs`（或设置环境变量 `KERNELLAB_PACKS_PATH`，多个目录用 `:` 分隔）
+- **审计模型调用**：`--audit-llm`（指定 `--max-versions` 时自动开启，不落盘鉴权头）
 
-使用 `--deepseek-live --max-versions 500` 运行路线搜索，种子计作 V1。状态切分、短序列路径、分块递推、变长任务分配、状态布局和门控融合分别注册为子路线。三次完整评测无明显进步会暂停对应路线。候选编译、执行或数值失败时，同一失败链最多提交两份修复源码，修复耗尽后切换到下一条可运行路线。相同源码只接纳一次。
+### 2.5 核对裁剪前的原始上下文
 
-所有已知子路线暂停后，Design Researcher 必须根据现有实验回执提出新的支路。新支路须指定父路线、对应的回执、不同的优化机制和可证伪的测试。新支路继承同样的停止规则，并记录在 `run_routes.json` 和 `lifecycle.jsonl` 中。运行时校验父路线与回执的归属，按标准化文本拦截重复假设和机制。
+长实验启用上下文预算裁剪时，所有被裁剪的原始 Prompt 数据会自动按索引归档在 `<run_dir>/context_archive/`。可随时通过 CLI 检索和还原：
 
-达到版本上限、预算接近耗尽，或三次开支路请求都未得到合格提案时，搜索结束，并对保留下来的最优版本发起一次终评。F1、F2、F3 是该次终评内部的三次测量。`run_result.json` 记录实际完成的版本数、是否达到上限和停止原因。
+```bash
+# 按角色 / 版本 / 回执 ID / 是否触发硬裁剪检索索引
+python3 -m kernel_agent_v1.cli inspect-context ./runs/l4_campaign --role design --version V5
+python3 -m kernel_agent_v1.cli inspect-context ./runs/l4_campaign --receipt receipt-0012 --trimmed-only
 
-`run_config.json` 记录启动配置。`run_routes.json` 记录父子路线、停滞计数、修复计数和暂停原因。`lifecycle.jsonl` 记录版本接纳、GPU 任务启动及终评排程。`events.jsonl` 和 `scheduler_decisions.jsonl` 记录事件和调度决定。`evidence/` 和 `packages/` 保存评测证据、判定、模型调用和候选源码。`pipeline_timeline.html` 汇总工作时间。指定版本数时自动开启模型调用日志，不记录 HTTP 鉴权头。
+# 按 archive_id 还原裁剪前的完整数据（带 SHA-256 校验），或仅查看指定字段
+python3 -m kernel_agent_v1.cli inspect-context ./runs/l4_campaign \
+  --archive-id ctx-00001-design-V1-atrex-fused-chunk-recurrence \
+  --section available_diagnoses
+```
+
+---
+
+## 3. 零代码接入新硬件与新任务
+
+系统内置统一通用执行器 `kernel_agent_v1.gpu_runner`，**换一张卡或换一个算子任务时无需改动任何框架代码，也无需重写 GPU Runner**。
+
+### 3.1 新增一个 `HardwarePack`
+
+创建目录 `my_hw/`：
+```text
+my_hw/
+├── hardware.json           # GPU 型号、SM 架构、显存/带宽/L2/SMEM 规格与能力边界
+├── diagnostic_rules.json   # 可选：NCU/编译器指标 -> 瓶颈与优化建议的声明式规则
+└── knowledge/
+    └── 01_boundary.md      # 硬件调优知识（支持 YAML frontmatter + Markdown 正文）
+```
+
+系统会自动根据 `hardware.json` 中的 `specs.l2_cache_mb` 计算冷 L2 刷新缓冲大小，并严格隔离跨架构知识条目。
+
+### 3.2 新增一个零代码 `TaskPack`
+
+创建目录 `my_task/`（无需写 `plugin.py`）：
+```text
+my_task/
+├── task.json               # 入口文件/符号（函数 run 或 nn.Module 类 Model）、ABI、容差、分块数、初始路线等
+├── definition.json         # 任务描述 + reference 参考实现 + 声明式 inputs 张量/标量规格
+├── workloads.jsonl         # 待测 shape 列表（每行含 uuid 与 axes / input_kwargs）
+├── seed/kernel.py          # 可选：种子实现（缺省时自动使用 definition.reference）
+└── knowledge/*.md          # 可选：算子领域知识
+```
+
+仅当任务需要特殊输入构造（如变长 `cu_seqlens`）、外部测速基线（如 FLA）或定制分层分块时，才按需添加轻量 `plugin.py` 钩子（`make_inputs` / `split_workblocks` / `build_timing_baseline` / `check_correctness` / `extra_correctness_check`）。
+
+直接传入目录路径即可开跑：
+
+```bash
+python3 -m kernel_agent_v1.cli run \
+  --backend real-gpu \
+  --hardware ./my_hw \
+  --task ./my_task \
+  --run-dir ./runs/my_task_run \
+  --deepseek-live --max-versions 30
+```
+
+---
+
+## 4. 运行产物说明
+
+每次运行会在 `--run-dir` 下输出完整可追溯产物：
+
+| 文件 / 目录 | 说明 |
+|---|---|
+| `run_config.json` / `run_result.json` | 启动配置、选用的 Pack 元信息与最终指标汇总 |
+| `run_routes.json` | 优化路线树状态、停滞/修复计数、动态发现支路与 Leader 记分卡 |
+| `events.jsonl` / `controller_state.json` | Controller 仅含消息头的事件日志与原子状态快照 |
+| `scheduler_decisions.jsonl` / `lifecycle.jsonl` | 调度打分解释日志与版本/GPU/终评生命周期记录 |
+| `evidence/` | 分块评测、ABBA、终评、NCU 报告、诊断结论与模型调用审计 |
+| `packages/` | SHA-256 封存的只读不可变候选代码包 |
+| `context_archive/` | `index.jsonl` 索引与 `blobs/*.json` 裁剪前原始上下文快照 |
+| `pipeline_timeline.html` | 各角色与 GPU 并发重叠时间线可视化 |
+
+---
+
+## 5. 简要设计
+
+- **单卡异步流水线与角色解耦**：`Controller` 作为唯一状态/租约/版本号写入方，仅消费轻量事件头；`Operator` 严格执行单卡独占租约、进程组隔离与 `nvidia-smi` 清理确认，并将 W1..W4 分块结果实时直投研究员，使模型研究/编码、CPU NCU 解析与 GPU 评测并发重叠。
+- **可信评测协议**：所有候选经 `Coder` AST/ABI 约束检查并 SHA-256 只读封存后，依次经过分块几何平均评测、条件配对 ABBA 复测，以及搜索结束后的 3 块独立终评（F1..F3），由 `Judge` 统一裁决晋升。
+- **三层研究员协作**：
+  - **Design Researcher**：基于实测证据与 Wiki 硬件边界提出具体 kernel 改动或失败修复；
+  - **Diagnosis Researcher**（`--dual-researcher`）：异步分析分块与 NCU 指标、匹配 `diagnostic_rules.json`，按需申请有界 GPU 诊断；
+  - **Leader Researcher**（`--leader-researcher`）：按慢节奏维护分 Regime Pareto 专家档案，协调跨父融合（`cross_parent_synthesis`）、局部聚焦（`focus_regime`）与非贪心多步轨迹（`A -> A+B -> A+B+C`）。
+- **兜底上下文管理**：`context_manager.py` 对 `route_context`、诊断结论、报错日志与分支发现列表做预算裁剪并维护跨路线 `RunMemory`；裁剪前原文自动写入 `context_archive/` 并建立索引供随时核对。

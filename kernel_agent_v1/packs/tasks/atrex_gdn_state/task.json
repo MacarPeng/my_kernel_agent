@@ -48,6 +48,12 @@
   "correctness": {
     "rtol": 0.02,
     "atol": 0.02,
+    "fp32_rtol": 0.01,
+    "fp32_atol": 0.01,
+    "check_dtype": true,
+    "forbid_inplace_args": [
+      "initial_state"
+    ],
     "notes": "Verify all 3 dict outputs (h, v_new in bf16; final_state in fp32) against reference.py; do not mutate initial_state in place."
   },
   "evaluation": {
@@ -57,7 +63,14 @@
       "reference"
     ],
     "baseline_artifact_id": "atrex-ref-baseline",
-    "runner_module": "kernel_agent_v1.atrex_gpu_runner",
+    "runner_module": "kernel_agent_v1.gpu_runner",
+    "flush_l2_cache": true,
+    "warmup_iters": 2,
+    "bench_iters": 5,
+    "abba_warmup_iters": 2,
+    "abba_iters": 5,
+    "final_warmup_iters": 3,
+    "final_iters": 10,
     "candidate_failure_statuses": [
       "compile_failed",
       "candidate_failed",

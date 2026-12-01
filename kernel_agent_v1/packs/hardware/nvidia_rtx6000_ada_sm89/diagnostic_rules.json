@@ -1,0 +1,62 @@
+{
+  "rules": [
+    {
+      "rule_id": "rtx6000-ada-lmem-spill",
+      "bottleneck": "register_spill",
+      "when": {
+        "metric": "lmem_spill_bytes",
+        "op": ">",
+        "value": 0
+      },
+      "severity": "high",
+      "explanation_template": "Detected {value} B local memory spill on SM89 RTX 6000 Ada / L40S; spills sharply inflate latency.",
+      "suggested_actions": [
+        "Reduce tile dimensions or num_stages to cut register pressure",
+        "Keep per-CTA static shared memory <= 48 KiB"
+      ]
+    },
+    {
+      "rule_id": "rtx6000-ada-high-regs",
+      "bottleneck": "register_pressure",
+      "when": {
+        "metric": "registers_per_thread",
+        "op": ">",
+        "value": 128
+      },
+      "severity": "medium",
+      "explanation_template": "High register usage ({value} regs/thread > 128) restricts SM89 warp occupancy.",
+      "suggested_actions": [
+        "Tune num_warps and tile sizes to keep registers/thread <= 128"
+      ]
+    },
+    {
+      "rule_id": "rtx6000-ada-dram-bound",
+      "bottleneck": "memory_bandwidth_bound",
+      "when": {
+        "metric": "dram_throughput_pct",
+        "op": ">=",
+        "value": 70.0
+      },
+      "severity": "high",
+      "explanation_template": "DRAM throughput at {value}% of peak (~960 GB/s GDDR6) indicates memory-bandwidth bound execution.",
+      "suggested_actions": [
+        "Exploit the 96 MB L2 cache via CTA swizzling and persistent tiling",
+        "Fuse auxiliary elementwise/gating kernels to cut global memory traffic"
+      ]
+    },
+    {
+      "rule_id": "rtx6000-ada-low-occupancy",
+      "bottleneck": "low_occupancy",
+      "when": {
+        "metric": "achieved_occupancy_pct",
+        "op": "<",
+        "value": 25.0
+      },
+      "severity": "medium",
+      "explanation_template": "Achieved warp occupancy ({value}%) is below 25% across 142 SMs.",
+      "suggested_actions": [
+        "Ensure grid size >= 142 CTAs to saturate SM89 SMs on smaller workloads"
+      ]
+    }
+  ]
+}

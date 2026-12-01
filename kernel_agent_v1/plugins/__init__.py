@@ -16,6 +16,7 @@ from kernel_agent_v1.plugins.registry import (
     resolve_task_pack,
 )
 from kernel_agent_v1.plugins.task import (
+    DEFAULT_RUNNER_MODULE,
     RouteTemplate,
     TaskCampaignSpec,
     TaskCorrectnessSpec,
@@ -25,11 +26,13 @@ from kernel_agent_v1.plugins.task import (
     TaskPromptRequirements,
     TaskSpec,
     load_task_pack,
+    synthesize_declarative_inputs,
     validate_python_sources,
     validate_task_pack,
 )
 
 __all__ = [
+    "DEFAULT_RUNNER_MODULE",
     "DiagnosticRule",
     "HardwarePack",
     "RouteTemplate",
@@ -49,6 +52,7 @@ __all__ = [
     "parse_knowledge_markdown",
     "resolve_hardware_pack",
     "resolve_task_pack",
+    "synthesize_declarative_inputs",
     "validate_hardware_pack",
     "validate_python_sources",
     "validate_task_pack",

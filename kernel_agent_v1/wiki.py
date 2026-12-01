@@ -87,7 +87,7 @@ class HardwareKnowledgePlugin:
                 self.hardware_pack = pack
                 self.entries = list(pack.entries) + list(extra_entries)
             else:
-                self.entries = self._default_entries(gpu_arch, toolchain) + list(extra_entries)
+                self.entries = list(extra_entries)
 
     @staticmethod
     def _try_load_builtin_pack(gpu_arch: str) -> Any | None:
@@ -123,165 +123,6 @@ class HardwareKnowledgePlugin:
         if self.hardware_pack is not None:
             return self.hardware_pack.match_diagnostic_rules(metrics)
         return []
-
-    @staticmethod
-    def _default_entries(gpu_arch: str, toolchain: str) -> list[KnowledgeEntry]:
-        entries = [
-            KnowledgeEntry(
-                entry_id="hw-l4-00",
-                gpu_arch="NVIDIA-L4",
-                toolchain=toolchain,
-                topic="l4_ada_hardware_boundary",
-                source="NVIDIA L4 Datasheet & Ada Lovelace Tuning Guide",
-                scope="SM89 / 24 GB GDDR6 (~300 GB/s), 48 MB L2, 58 SMs, 100 KiB SMEM/SM",
-                version=toolchain,
-                guidance=(
-                    "NVIDIA L4 (SM89 Ada) supports BF16/TF32/FP8 Tensor Cores and SM80 cp.async "
-                    "(no TMA/WGMMA). Prioritize L2 cache reuse (48 MB) and fuse gates/epilogues "
-                    "to reduce GDDR6 traffic (~300 GB/s); keep per-CTA static SMEM <= 48 KiB."
-                ),
-                keywords=("l4", "sm89", "ada", "l2", "bandwidth", "cp.async", "gdn", "bf16"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-reg-01",
-                gpu_arch="NVIDIA-H100-SXM",
-                toolchain=toolchain,
-                topic="register_pressure_occupancy",
-                source="NVIDIA Hopper Tuning Guide & NCU Profiling Playbook",
-                scope="SM90 / short-sequence & high-state-dim GDN kernels",
-                version=toolchain,
-                guidance=(
-                    "Keep per-thread register count <= 128 to sustain >= 50% warp occupancy "
-                    "on SM90; local memory spills in short-sequence blocks sharply inflate latency."
-                ),
-                keywords=("register", "spill", "occupancy", "short", "probe", "ncu"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-layout-02",
-                gpu_arch="NVIDIA-H100-SXM",
-                toolchain=toolchain,
-                topic="smem_layout_swizzle",
-                source="CUDA C++ Best Practices & Triton Shared Memory Layout Notes",
-                scope="SM90 / chunked matrix & state recurrence tiles",
-                version=toolchain,
-                guidance=(
-                    "Use 128B swizzled shared memory layouts and vectorized 16B cp.async/TMA "
-                    "loads to eliminate shared-memory bank conflicts in chunkwise GDN scans."
-                ),
-                keywords=("layout", "shared", "bank", "swizzle", "tma", "memory", "coalesce"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-tma-03",
-                gpu_arch="NVIDIA-H100-SXM",
-                toolchain=toolchain,
-                topic="wgmma_tma_pipeline",
-                source="NVIDIA Hopper Architecture Whitepaper",
-                scope="SM90 / Hopper async TMA + WGMMA warpgroup pipeline",
-                version=toolchain,
-                guidance=(
-                    "Align tensor tiles to 64x16 FP16/BF16 WGMMA shapes and overlap TMA bulk "
-                    "async copies with warpgroup MMA using 2-3 producer/consumer stages."
-                ),
-                keywords=("tma", "wgmma", "hopper", "sm90", "pipeline", "stage", "async"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-dataflow-04",
-                gpu_arch=gpu_arch,
-                toolchain=toolchain,
-                topic="work_partitioning_dataflow",
-                source="GDN KernelLab Architecture Notes",
-                scope="gdn-unified-v2 / varlen & multi-head workloads",
-                version=toolchain,
-                guidance=(
-                    "Split long sequences across persistent CTAs and fuse intra-chunk state "
-                    "updates in registers/SMEM before global writeback to cut HBM roundtrips."
-                ),
-                keywords=("partition", "dataflow", "fusion", "persistent", "chunk", "long"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-compiler-05",
-                gpu_arch=gpu_arch,
-                toolchain=toolchain,
-                topic="ptx_sass_compiler_flags",
-                source="NVCC/PTXAS & Triton Compiler Behavior Reference",
-                scope=toolchain,
-                version=toolchain,
-                guidance=(
-                    "Inspect PTX/SASS lmem spill bytes and unroll pragmas off-GPU via CPU "
-                    "compiler analysis before allocating a GPU profiling slot."
-                ),
-                keywords=("compiler", "ptx", "sass", "ir", "unroll", "spill"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-a100-06",
-                gpu_arch="NVIDIA-A100-SXM",
-                toolchain=toolchain,
-                topic="ampere_cp_async_smem",
-                source="NVIDIA Ampere Tuning Guide",
-                scope="SM80 / 164KB shared memory & cp.async.cg",
-                version=toolchain,
-                guidance=(
-                    "Use cp.async.cg 16B bypass L1 for streaming K/V chunks and limit SMEM "
-                    "per CTA <= 80KB when targeting 2 CTAs/SM for latency hiding."
-                ),
-                keywords=("a100", "sm80", "cp.async", "shared", "ampere"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-l40s-07",
-                gpu_arch="NVIDIA-L40S",
-                toolchain=toolchain,
-                topic="ada_l2_bandwidth_balance",
-                source="NVIDIA Ada Lovelace Tuning Guide",
-                scope="SM89 / lower HBM bandwidth, 96MB L2 cache",
-                version=toolchain,
-                guidance=(
-                    "Prioritize L2 cache persistence and CTA swizzling on SM89 to compensate "
-                    "for lower HBM bandwidth relative to SXM Hopper/Ampere."
-                ),
-                keywords=("l40s", "sm89", "ada", "l2", "bandwidth", "swizzle"),
-            ),
-            KnowledgeEntry(
-                entry_id="hw-precision-08",
-                gpu_arch=gpu_arch,
-                toolchain=toolchain,
-                topic="gdn_numerical_stability",
-                source="GDN Protocol & Numerical Verification Notes",
-                scope="gdn-unified-v2 / bf16/fp16 decay & state accumulation",
-                version=toolchain,
-                guidance=(
-                    "Accumulate gated recurrence decay exp(g) and hidden state updates in FP32 "
-                    "before downcasting outputs to BF16/FP16 to avoid long-sequence drift."
-                ),
-                keywords=("numerical", "precision", "fp32", "bf16", "decay", "correctness"),
-            ),
-        ]
-        # Load curated Ada/GDN/NCU hardware knowledge docs adapted from KernelLab assets
-        try:
-            from kernel_agent_v1.gdn_task import load_curated_knowledge_files
-
-            for doc in load_curated_knowledge_files():
-                name = doc["name"]
-                arch = (
-                    "NVIDIA-L4"
-                    if "ada" in name
-                    else ("NVIDIA-A100-SXM" if "ampere" in name else gpu_arch)
-                )
-                entries.append(
-                    KnowledgeEntry(
-                        entry_id=f"hw-doc-{name}",
-                        gpu_arch=arch,
-                        toolchain=toolchain,
-                        topic=name.replace("-", "_"),
-                        source=f"KernelLab curated knowledge ({name}.md)",
-                        scope="gdn-unified-v2 / curated hardware & profiling boundary",
-                        version=toolchain,
-                        guidance=doc["content"][:600],
-                        keywords=tuple(name.split("-")) + ("gdn", "sm89", "ncu", "register"),
-                    )
-                )
-        except Exception:
-            pass
-        return entries
 
     def add_verified_lesson(
         self,
@@ -391,7 +232,7 @@ class RouteNode:
     priority: float = 1.0
     status: str = RouteStatus.ACTIVE.value
     reference_version_id: str | None = "V0"
-    reference_artifact_id: str | None = "fla-baseline"
+    reference_artifact_id: str | None = "baseline"
     reference_score: float = 1.0
     best_version_id: str | None = None
     best_artifact_id: str | None = None
@@ -451,7 +292,7 @@ class ExperimentRouteTree:
         parent_direction_id: str | None = None,
         priority: float = 1.0,
         reference_version_id: str | None = "V0",
-        reference_artifact_id: str | None = "fla-baseline",
+        reference_artifact_id: str | None = "baseline",
         reference_score: float = 1.0,
     ) -> RouteNode:
         if direction_id in self.routes:
@@ -689,7 +530,7 @@ class KernelWiki:
         self.hardware_plugin = hardware_plugin or HardwareKnowledgePlugin()
         self.route_tree = route_tree or ExperimentRouteTree()
         self._lookup_counter = 0
-        self.valid_lookups: dict[str, WikiLookupResult] = {}
+        self.valid_lookups: dict[str, dict[str, Any]] = {}
         self.measurements: dict[str, dict[str, Any]] = {}
         self.diagnoses: dict[str, dict[str, Any]] = {}
 
@@ -749,7 +590,12 @@ class KernelWiki:
             timestamp=timestamp,
             hardware_spec=hw_spec,
         )
-        self.valid_lookups[lookup_id] = res
+        # Store lightweight credential metadata instead of full route_context copies (prevents O(N^2) RAM growth)
+        self.valid_lookups[lookup_id] = {
+            "lookup_id": lookup_id,
+            "direction_id": direction_id,
+            "timestamp": timestamp,
+        }
         return res
 
     def has_valid_lookup(self, lookup_id: str) -> bool:
