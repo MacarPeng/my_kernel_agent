@@ -609,8 +609,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Enable slow-cadence Leader Researcher for Regime Pareto portfolio & non-greedy A->A+B->A+B+C trajectories (requires --deepseek-live --max-versions).",
     )
     run_p.add_argument(
-        "--leader-review-interval", type=int, default=3,
-        help="Versions closed between periodic Leader Researcher strategic reviews (default: 3).",
+        "--leader-review-interval", type=int, default=6,
+        help="Versions closed between periodic Leader Researcher strategic reviews (default: 6).",
     )
     run_p.add_argument("--deepseek-model", type=str, default="deepseek-flash")
     run_p.add_argument(

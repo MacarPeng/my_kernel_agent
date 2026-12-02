@@ -226,7 +226,7 @@ class VersionLineageEntry:
 class RegimeParetoArchive:
     """Maintains per-regime specialists, latency shares, and oracle synthesis potential."""
 
-    def __init__(self, classifier: RegimeClassifier, *, oracle_gain_threshold: float = 0.005) -> None:
+    def __init__(self, classifier: RegimeClassifier, *, oracle_gain_threshold: float = 0.015) -> None:
         self.classifier = classifier
         self.oracle_gain_threshold = oracle_gain_threshold
         self.specialists: dict[str, RegimeSpecialist] = {}
@@ -658,16 +658,20 @@ class LeaderResearcher:
         llm: LLMClient,
         *,
         task_pack: TaskPack | None = None,
-        review_interval: int = 3,
+        review_interval: int = 6,
         cooldown_versions: int = 2,
         stagnation_trigger: int = 3,
-        oracle_gain_threshold: float = 0.005,
+        oracle_gain_threshold: float = 0.015,
+        dominant_regime_share_pct: float = 35.0,
+        dominant_regime_stagnation_versions: int = 3,
     ) -> None:
         self.llm = llm
         self.task_pack = task_pack
         self.review_interval = max(2, int(review_interval))
         self.cooldown_versions = max(1, int(cooldown_versions))
         self.stagnation_trigger = max(2, int(stagnation_trigger))
+        self.dominant_regime_share_pct = max(0.0, float(dominant_regime_share_pct))
+        self.dominant_regime_stagnation_versions = max(1, int(dominant_regime_stagnation_versions))
 
         workloads = task_pack.load_workloads() if task_pack is not None else []
         rules = task_pack.spec.regimes if task_pack is not None else ()
@@ -758,6 +762,25 @@ class LeaderResearcher:
         )
         return self._last_trajectory_event
 
+    def _dominant_stagnant_regime(
+        self, incumbent_version_id: str | None
+    ) -> RegimeSpecialist | None:
+        """Return the highest-latency-share regime meeting the prolonged bottleneck threshold.
+
+        Silence is broken only when a core regime holding >= dominant_regime_share_pct (default 35%)
+        of total incumbent latency has stagnated for >= dominant_regime_stagnation_versions (default 3).
+        """
+        self.archive.refresh_incumbent_view(incumbent_version_id)
+        candidates = [
+            sp
+            for sp in self.archive.specialists.values()
+            if sp.incumbent_latency_share_pct >= self.dominant_regime_share_pct
+            and sp.stagnant_versions >= self.dominant_regime_stagnation_versions
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda sp: (sp.incumbent_latency_share_pct, sp.stagnant_versions))
+
     def should_review(self, rt: KernelLabRuntime, *, repairing: bool = False) -> tuple[bool, str]:
         """Event-driven slow-cadence trigger policy."""
         if repairing:
@@ -778,10 +801,18 @@ class LeaderResearcher:
             return True, f"trajectory_{self._last_trajectory_event}"
 
         since_last = self._closed_count - self._last_review_closed_count
-        if self._pending_pareto_breakthrough and since_last >= self.cooldown_versions:
-            return True, "regime_pareto_synthesis_opportunity"
-        if self._versions_since_promotion >= self.stagnation_trigger and since_last >= self.cooldown_versions:
-            return True, f"global_stagnation_{self._versions_since_promotion}_versions"
+        if since_last >= self.cooldown_versions:
+            if self._pending_pareto_breakthrough:
+                return True, "regime_pareto_synthesis_opportunity"
+            dom = self._dominant_stagnant_regime(rt.controller.global_best_version_id)
+            if dom is not None:
+                return (
+                    True,
+                    f"dominant_regime_stagnation:{dom.regime_id}:"
+                    f"{dom.stagnant_versions}v:{dom.incumbent_latency_share_pct:.1f}pct",
+                )
+            if self._versions_since_promotion >= self.stagnation_trigger:
+                return True, f"global_stagnation_{self._versions_since_promotion}_versions"
         if since_last >= self.review_interval:
             return True, f"periodic_interval_{since_last}_versions"
         return False, "cooldown"
@@ -841,6 +872,7 @@ class LeaderResearcher:
         closed_completed_versions = [
             e.version_id for e in self.archive.lineage if e.status == "completed"
         ]
+        dom_stagnant = self._dominant_stagnant_regime(inc_ver)
         ctx: dict[str, Any] = {
             "trigger_reason": trigger_reason,
             "policy_constraints": {
@@ -848,6 +880,7 @@ class LeaderResearcher:
                 "recommended_escalation": recommended_escalation,
                 "last_applied_action": self._last_applied_action,
                 "last_action_promoted": self._last_action_promoted,
+                "dominant_stagnant_regime": dom_stagnant.to_dict() if dom_stagnant is not None else None,
             },
             "run_budget_status": {
                 "wall_elapsed_s": round(now_s, 1),

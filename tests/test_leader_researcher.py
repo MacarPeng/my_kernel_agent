@@ -561,6 +561,97 @@ class TestLeaderResearcherIntegration(unittest.TestCase):
             self.assertIsNotNone(ldr.trajectories.active)
             self.assertEqual(call_num[0], 3)
 
+    def test_silence_gates_periodic_6_dominant_regime_35pct_and_1p5pct_synthesis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt, pack = self._setup_runtime_with_closed_versions(tmpdir)
+            llm = ScriptedDeepSeekClient(lambda _: {"action": "focus_regime"})
+            ldr = LeaderResearcher(llm, task_pack=pack)
+
+            self.assertEqual(ldr.review_interval, 6)
+            self.assertAlmostEqual(ldr.archive.oracle_gain_threshold, 0.015)
+            self.assertAlmostEqual(ldr.dominant_regime_share_pct, 35.0)
+            self.assertEqual(ldr.dominant_regime_stagnation_versions, 3)
+
+            workloads = pack.load_workloads()
+
+            def cases_for(low_sp: float, mid_sp: float, huge_sp: float) -> list[dict]:
+                out = []
+                for row in workloads:
+                    reg = ldr.classifier.classify(row["uuid"])
+                    sp = {
+                        "low_hv_ultra_long_t": low_sp,
+                        "low_hv_short_t": low_sp,
+                        "high_hv_mid_state": mid_sp,
+                        "high_hv_huge_state": huge_sp,
+                    }[reg]
+                    out.append({"uuid": row["uuid"], "correct": True, "baseline_ms": 100.0, "candidate_ms": 100.0 / sp})
+                return out
+
+            def record_climb(vid: str, par: str, low_sp: float, mid_sp: float, huge_sp: float, inc: str) -> None:
+                cs = cases_for(low_sp, mid_sp, huge_sp)
+                import math
+                exact_gm = math.exp(sum(math.log(c["baseline_ms"] / c["candidate_ms"]) for c in cs) / len(cs))
+                ldr.on_version_closed(
+                    version_id=vid, artifact_id=f"a-{vid}", parent_version_id=par, direction_id="route-low",
+                    cases=cs, global_geomean=exact_gm, all_correct=True, failed=False, incumbent_version_id=inc,
+                )
+                rt.controller.global_best_version_id = inc
+
+            # V1..V4 climbing on low_hv while high_hv_mid_state (~70% latency share) stagnates
+            record_climb("V1", "V0", 1.0, 1.0, 1.0, "V1")
+            record_climb("V2", "V1", 15.0, 4.0, 4.0, "V2")
+            # Only 2 closed, periodic=6, stagnant=0 -> stays silent
+            ok, reason = ldr.should_review(rt)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "cooldown")
+
+            # V3 improves low_hv -> incumbent promoted (no global stagnation!), high_hv stagnant_versions=1
+            record_climb("V3", "V2", 18.0, 4.0, 4.0, "V3")
+            # V4 improves low_hv -> incumbent promoted, high_hv stagnant_versions=2 (still < 3 -> silent!)
+            record_climb("V4", "V3", 20.0, 4.0, 4.0, "V4")
+            ok, reason = ldr.should_review(rt)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "cooldown")
+
+            # V5 improves low_hv again -> incumbent promoted, but high_hv_mid_state (>35% share) hits stagnant_versions=3!
+            record_climb("V5", "V4", 22.0, 4.0, 4.0, "V5")
+            ok, reason = ldr.should_review(rt)
+            self.assertTrue(ok)
+            self.assertTrue(reason.startswith("dominant_regime_stagnation:high_hv_mid_state:3v:"))
+
+            # Oracle synthesis below 1.5% is NOT actionable, >= 1.5% IS actionable
+            ldr2 = LeaderResearcher(llm, task_pack=pack)
+            cs_v2 = cases_for(20.0, 5.0, 5.0)
+            import math
+            gm_v2 = math.exp(sum(math.log(c["baseline_ms"] / c["candidate_ms"]) for c in cs_v2) / len(cs_v2))
+            ldr2.on_version_closed(
+                version_id="V2", artifact_id="a2", parent_version_id="V1", direction_id="route-low",
+                cases=cs_v2, global_geomean=gm_v2, all_correct=True, failed=False, incumbent_version_id="V2",
+            )
+            cs_v3 = cases_for(19.5, 5.05, 5.0)
+            gm_v3 = math.exp(sum(math.log(c["baseline_ms"] / c["candidate_ms"]) for c in cs_v3) / len(cs_v3))
+            ldr2.on_version_closed(
+                version_id="V3", artifact_id="a3", parent_version_id="V2", direction_id="route-high",
+                cases=cs_v3, global_geomean=gm_v3, all_correct=True, failed=False, incumbent_version_id="V2",
+            )
+            opp_small = ldr2.archive.oracle_synthesis_opportunity("V2")
+            self.assertIsNotNone(opp_small)
+            assert opp_small is not None
+            self.assertFalse(opp_small["actionable"])
+            self.assertFalse(ldr2._pending_pareto_breakthrough)
+
+            cs_v4 = cases_for(18.0, 5.8, 5.5)
+            gm_v4 = math.exp(sum(math.log(c["baseline_ms"] / c["candidate_ms"]) for c in cs_v4) / len(cs_v4))
+            ldr2.on_version_closed(
+                version_id="V4", artifact_id="a4", parent_version_id="V2", direction_id="route-high",
+                cases=cs_v4, global_geomean=gm_v4, all_correct=True, failed=False, incumbent_version_id="V2",
+            )
+            opp_big = ldr2.archive.oracle_synthesis_opportunity("V2")
+            self.assertIsNotNone(opp_big)
+            assert opp_big is not None
+            self.assertTrue(opp_big["actionable"])
+            self.assertTrue(ldr2._pending_pareto_breakthrough)
+
     def test_invalid_leader_proposal_safely_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rt, pack = self._setup_runtime_with_closed_versions(tmpdir)
